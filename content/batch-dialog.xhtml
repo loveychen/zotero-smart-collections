@@ -1,0 +1,374 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="UTF-8" />
+  <title>Zotero Smart Collections · 批量智能整理</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --sc-bg: var(--color-background, #ffffff);
+      --sc-surface: var(--color-sidepane, #f5f7fa);
+      --sc-subtle: var(--color-toolbar, #f1f5f9);
+      --sc-button: var(--color-button, #ffffff);
+      --sc-fg: var(--fill-primary, #111827);
+      --sc-fg-muted: var(--fill-secondary, #64748b);
+      --sc-border: var(--color-border, rgba(128, 128, 128, 0.24));
+      --sc-accent: var(--accent-blue, #4072e5);
+      --sc-teal: var(--accent-teal, #3b8fa8);
+      --sc-green: var(--accent-green, #39bf68);
+      --sc-yellow: var(--accent-yellow, #faa700);
+      --sc-red: var(--accent-red, #db2c3a);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-sc-theme="light"]) {
+        --sc-bg: var(--color-background, #1e1e1e);
+        --sc-surface: var(--color-sidepane, #2a2a2c);
+        --sc-subtle: var(--color-toolbar, #252527);
+        --sc-button: var(--color-button, #38383a);
+        --sc-fg: var(--fill-primary, rgba(255, 255, 255, 0.9));
+        --sc-fg-muted: var(--fill-secondary, rgba(255, 255, 255, 0.58));
+        --sc-border: var(--color-border, rgba(255, 255, 255, 0.18));
+      }
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--sc-bg);
+      color: var(--sc-fg);
+      height: 100%;
+    }
+    body {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      box-sizing: border-box;
+      gap: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .header h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    /* Segmented control (replaces Gecko-glitchy XHTML select) */
+    .segmented {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 8px;
+      background-color: var(--sc-subtle);
+      border: 1px solid var(--sc-border);
+      gap: 2px;
+    }
+    .seg-btn {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background-color: transparent;
+      color: var(--sc-fg-muted);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .seg-btn:hover:not(.active) {
+      color: var(--sc-fg);
+      background-color: color-mix(in srgb, var(--sc-fg) 6%, transparent);
+    }
+    .seg-btn.active {
+      background-color: var(--sc-bg);
+      color: var(--sc-fg);
+      border-color: var(--sc-border);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+    button {
+      padding: 6px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--sc-border);
+      background-color: var(--sc-button);
+      color: var(--sc-fg);
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: opacity 0.15s ease, background-color 0.15s ease;
+    }
+    button:hover:not(:disabled) {
+      opacity: 0.9;
+    }
+    button:focus-visible, .seg-btn:focus-visible, input:focus-visible {
+      outline: 2px solid var(--sc-accent);
+      outline-offset: 1px;
+    }
+    button.primary {
+      background-color: var(--sc-accent);
+      color: #fff;
+      border-color: var(--sc-accent);
+      font-weight: 600;
+    }
+    button.apply {
+      background-color: var(--sc-green);
+      color: #fff;
+      border-color: var(--sc-green);
+      font-weight: 600;
+    }
+    button.danger {
+      border-color: color-mix(in srgb, var(--sc-red) 55%, transparent);
+      color: color-mix(in srgb, var(--sc-red) 82%, var(--sc-fg));
+    }
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+    .status-card {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background-color: var(--sc-subtle);
+      border: 1px solid var(--sc-border);
+    }
+    .status-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .progress-track {
+      height: 5px;
+      border-radius: 999px;
+      background-color: color-mix(in srgb, var(--sc-fg) 10%, transparent);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background-color: var(--sc-accent);
+      border-radius: 999px;
+      transition: width 0.2s ease;
+    }
+    .table-wrap {
+      flex: 1;
+      overflow: auto;
+      border: 1px solid var(--sc-border);
+      border-radius: 8px;
+      background-color: var(--sc-bg);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      table-layout: fixed;
+      background-color: var(--sc-bg);
+    }
+    thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      text-align: left;
+      padding: 8px 8px;
+      background-color: var(--sc-surface);
+      border-bottom: 1px solid var(--sc-border);
+      font-weight: 600;
+      font-size: 11.5px;
+      color: var(--sc-fg-muted);
+    }
+    tbody tr {
+      border-bottom: 1px solid var(--sc-border);
+    }
+    tbody tr:hover {
+      background-color: color-mix(in srgb, var(--sc-fg) 3%, transparent);
+    }
+    tbody td {
+      padding: 8px 8px;
+      vertical-align: top;
+      word-break: break-word;
+      line-height: 1.48;
+    }
+    .pill {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .pill.primary-role {
+      background: color-mix(in srgb, var(--sc-accent) 16%, transparent);
+      color: color-mix(in srgb, var(--sc-accent) 80%, var(--sc-fg));
+      border: 1px solid color-mix(in srgb, var(--sc-accent) 30%, transparent);
+    }
+    .pill.secondary-role {
+      background: color-mix(in srgb, var(--sc-teal) 16%, transparent);
+      color: color-mix(in srgb, var(--sc-teal) 80%, var(--sc-fg));
+      border: 1px solid color-mix(in srgb, var(--sc-teal) 30%, transparent);
+    }
+    .pill.ok {
+      background: color-mix(in srgb, var(--sc-green) 16%, transparent);
+      color: color-mix(in srgb, var(--sc-green) 78%, var(--sc-fg));
+      border: 1px solid color-mix(in srgb, var(--sc-green) 30%, transparent);
+    }
+    .pill.review {
+      background: color-mix(in srgb, var(--sc-yellow) 16%, transparent);
+      color: color-mix(in srgb, var(--sc-yellow) 78%, var(--sc-fg));
+      border: 1px solid color-mix(in srgb, var(--sc-yellow) 30%, transparent);
+    }
+    .pill.offline {
+      background: color-mix(in srgb, var(--sc-fg-muted) 14%, transparent);
+      color: var(--sc-fg-muted);
+      border: 1px solid var(--sc-border);
+    }
+    .pill.running {
+      background: color-mix(in srgb, var(--sc-accent) 18%, transparent);
+      color: color-mix(in srgb, var(--sc-accent) 85%, var(--sc-fg));
+      border: 1px solid color-mix(in srgb, var(--sc-accent) 36%, transparent);
+    }
+    .pill.err {
+      background: color-mix(in srgb, var(--sc-red) 16%, transparent);
+      color: color-mix(in srgb, var(--sc-red) 82%, var(--sc-fg));
+      border: 1px solid color-mix(in srgb, var(--sc-red) 34%, transparent);
+    }
+    tbody tr.row-active {
+      background-color: color-mix(in srgb, var(--sc-accent) 7%, transparent);
+    }
+    tbody tr.row-done {
+      background-color: color-mix(in srgb, var(--sc-green) 6%, transparent);
+    }
+    tbody tr.row-error {
+      background-color: color-mix(in srgb, var(--sc-red) 7%, transparent);
+    }
+    .row-subnote {
+      margin-top: 3px;
+      font-size: 10.5px;
+      color: var(--sc-fg-muted);
+      line-height: 1.35;
+    }
+    .col-tags {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .col-tag-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding-top: 8px;
+      border-top: 1px solid var(--sc-border);
+    }
+    .muted {
+      color: var(--sc-fg-muted);
+      font-size: 12px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h2 id="sc-batch-title">批量智能整理</h2>
+    <div class="controls">
+      <div id="sc-batch-mode-group" class="segmented" role="radiogroup" aria-label="推荐模式">
+        <button class="seg-btn active" data-value="confirm" type="button" role="radio" aria-checked="true">BM25 + LLM 审阅</button>
+        <button class="seg-btn" data-value="hybrid-auto" type="button" role="radio" aria-checked="false">混合自动归档</button>
+        <button class="seg-btn" data-value="bm25-only" type="button" role="radio" aria-checked="false">仅 BM25 离线</button>
+      </div>
+      <div id="sc-batch-conc-group" class="segmented" role="radiogroup" aria-label="LLM 并发数" title="控制同时发起的 LLM 请求数（默认 4 路）">
+        <button class="seg-btn" data-value="2" type="button" role="radio" aria-checked="false">2并发</button>
+        <button class="seg-btn active" data-value="4" type="button" role="radio" aria-checked="true">4并发</button>
+        <button class="seg-btn" data-value="6" type="button" role="radio" aria-checked="false">6并发</button>
+        <button class="seg-btn" data-value="8" type="button" role="radio" aria-checked="false">8并发</button>
+      </div>
+      <button id="sc-batch-start" class="primary" type="button">开始分析</button>
+      <button id="sc-batch-stop" class="danger" type="button" disabled="disabled">停止</button>
+    </div>
+  </div>
+
+  <div class="status-card">
+    <div class="status-top">
+      <span id="sc-batch-status">准备就绪。</span>
+      <div id="sc-batch-filter-group" class="segmented" role="radiogroup" aria-label="结果筛选">
+        <button class="seg-btn active" data-filter="all" type="button" role="radio" aria-checked="true">全部</button>
+        <button class="seg-btn" data-filter="actionable" type="button" role="radio" aria-checked="false">待应用</button>
+        <button class="seg-btn" data-filter="applied" type="button" role="radio" aria-checked="false">已归档</button>
+      </div>
+    </div>
+    <div class="progress-track">
+      <div id="sc-batch-progress-fill" class="progress-fill"></div>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:34px;text-align:center;">
+            <input id="sc-batch-select-all" type="checkbox" title="全选 / 取消全选" />
+          </th>
+          <th style="width:23%;">文献标题</th>
+          <th style="width:13%;">状态 / 置信度</th>
+          <th style="width:28%;">LLM 判定推荐 Collection</th>
+          <th>判定依据（命中的准入条款）</th>
+        </tr>
+      </thead>
+      <tbody id="sc-batch-tbody"></tbody>
+    </table>
+  </div>
+
+  <div class="footer">
+    <div class="controls">
+      <span class="muted">应用方式：</span>
+      <div id="sc-batch-write-group" class="segmented" role="radiogroup" aria-label="写入模式">
+        <button class="seg-btn active" data-value="append" type="button" role="radio" aria-checked="true">追加到推荐目录</button>
+        <button class="seg-btn" data-value="replace" type="button" role="radio" aria-checked="false">替换为推荐归属</button>
+      </div>
+    </div>
+    <div class="controls">
+      <span id="sc-batch-selected-count" class="muted">已选 0 项</span>
+      <button id="sc-batch-apply-all" class="apply" type="button" disabled="disabled">一键应用勾选条目</button>
+      <button type="button" onclick="window.close()">关闭</button>
+    </div>
+  </div>
+
+  <script>
+    window.addEventListener("load", function () {
+      try {
+        const z = window.opener?.Zotero || window.Zotero;
+        z?.SmartCollections?.onBatchDialogLoad(window);
+      } catch (e) {
+        console.error(e);
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">
+  <style>
+    .folder-fill { fill: rgba(59, 143, 168, 0.10); }
+    .stroke-main { stroke: #3B8FA8; }
+    .sparkle-fill { fill: #3B8FA8; }
+    @media (prefers-color-scheme: dark) {
+      .folder-fill { fill: rgba(126, 200, 220, 0.16); }
+      .stroke-main { stroke: #7EC8DC; }
+      .sparkle-fill { fill: #7EC8DC; }
+    }
+  </style>
+  <path class="folder-fill stroke-main" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"
+        d="M3.2 7.2C3.2 6.095 4.095 5.2 5.2 5.2H9.3L11.2 7.2H18.8C19.905 7.2 20.8 8.095 20.8 9.2V17.6C20.8 18.705 19.905 19.6 18.8 19.6H5.2C4.095 19.6 3.2 18.705 3.2 17.6V7.2Z"/>
+  <path class="sparkle-fill"
+        d="M12 9.4L13.05 12.15L15.8 13.2L13.05 14.25L12 17L10.95 14.25L8.2 13.2L10.95 12.15L12 9.4Z"/>
+</svg>

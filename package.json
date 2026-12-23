@@ -1,0 +1,30 @@
+{
+  "name": "zotero-smart-collections",
+  "version": "0.9.2",
+  "description": "Two-stage smart collection governance and hybrid BM25 + LLM filing plugin for Zotero 8–11",
+  "license": "MIT",
+  "author": "loveychen",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/loveychen/zotero-smart-collections.git"
+  },
+  "homepage": "https://github.com/loveychen/zotero-smart-collections",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs --xpi",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "eval:offline": "node --experimental-strip-types scripts/eval-offline.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}

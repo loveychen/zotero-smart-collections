@@ -1,0 +1,156 @@
+<vbox xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+      xmlns:html="http://www.w3.org/1999/xhtml"
+      onload="Zotero.SmartCollections?.onPrefsLoad(window)"
+      style="padding: 8px 4px;">
+
+  <html:div style="display:flex;flex-direction:column;gap:14px;max-width:740px;font-size:13px;">
+
+    <html:div>
+      <html:h2 style="margin:0 0 4px 0;font-size:16px;">Zotero Smart Collections</html:h2>
+      <html:div style="opacity:0.75;font-size:12px;">
+        基于本地中英双语双通道 BM25（目录画像 + 去偏近邻）与 OpenAI-compatible LLM 的智能分组插件。
+      </html:div>
+    </html:div>
+
+    <!-- 1. Trigger & Confidence Gate -->
+    <html:fieldset style="border:1px solid var(--color-border, rgba(128,128,128,0.3));border-radius:8px;padding:10px 14px;">
+      <html:legend style="font-weight:700;padding:0 6px;">触发模式与自动归档门控</html:legend>
+      <html:div style="display:grid;grid-template-columns:180px 1fr;gap:8px 12px;align-items:center;">
+        <html:label>运行模式</html:label>
+        <html:div id="sc-pref-mode-group" style="display:flex;flex-wrap:wrap;gap:5px;">
+          <html:button type="button" class="sc-seg-btn" data-value="hybrid-auto" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">混合模式（高置信自动 + 低置信确认）</html:button>
+          <html:button type="button" class="sc-seg-btn" data-value="confirm-only" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">纯推荐确认</html:button>
+          <html:button type="button" class="sc-seg-btn" data-value="disabled" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">仅手动触发</html:button>
+        </html:div>
+
+        <html:label for="sc-pref-threshold">自动归档置信度阈值</html:label>
+        <html:div style="display:flex;align-items:center;gap:8px;">
+          <html:input id="sc-pref-threshold" type="number" min="0.5" max="0.99" step="0.01" style="width:80px;padding:3px 6px;"/>
+          <html:span style="opacity:0.7;font-size:11.5px;">默认 0.85，且需同时命中 BM25 共识与未归档保护</html:span>
+        </html:div>
+
+        <html:label for="sc-pref-auto-tag">自动归档复查标签</html:label>
+        <html:input id="sc-pref-auto-tag" type="text" placeholder="auto-filed（留空则不打标签）" style="padding:4px 6px;"/>
+
+        <html:label for="sc-pref-debounce">入库防抖等待（秒）</html:label>
+        <html:input id="sc-pref-debounce" type="number" min="1" max="30" step="1" style="width:80px;padding:3px 6px;"/>
+
+        <html:label></html:label>
+        <html:label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <html:input id="sc-pref-remove-nonleaf" type="checkbox"/>
+          <html:span>自动归档时同步移出滞留的非叶父容器</html:span>
+        </html:label>
+      </html:div>
+    </html:fieldset>
+
+    <!-- 2. Taxonomy & BM25 Rules -->
+    <html:fieldset style="border:1px solid var(--color-border, rgba(128,128,128,0.3));border-radius:8px;padding:10px 14px;">
+      <html:legend style="font-weight:700;padding:0 6px;">分类规范与检索约束</html:legend>
+      <html:div style="display:grid;grid-template-columns:180px 1fr;gap:8px 12px;align-items:center;">
+        <html:label></html:label>
+        <html:label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <html:input id="sc-pref-leaf-only" type="checkbox"/>
+          <html:span>仅推荐叶节点（Leaf-only，非叶父容器不作为目标）</html:span>
+        </html:label>
+
+        <html:label for="sc-pref-max-cols">单篇最大归属目录数</html:label>
+        <html:div style="display:flex;align-items:center;gap:8px;">
+          <html:input id="sc-pref-max-cols" type="number" min="1" max="8" step="1" style="width:80px;padding:3px 6px;"/>
+          <html:span style="opacity:0.7;font-size:11.5px;">默认 3（1 主 + 0~2 副）</html:span>
+        </html:div>
+
+        <html:label for="sc-pref-topk">BM25 召回候选数 (Top-K)</html:label>
+        <html:input id="sc-pref-topk" type="number" min="5" max="25" step="1" style="width:80px;padding:3px 6px;"/>
+
+        <html:label></html:label>
+        <html:label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <html:input id="sc-pref-fallback-dir" type="checkbox"/>
+          <html:span>中小目录树（≤65 叶节点）附带全量目录索引供 LLM 漏召回兜底</html:span>
+        </html:label>
+
+        <html:label for="sc-pref-tax-path">自定义规范 Markdown</html:label>
+        <html:div style="display:flex;gap:6px;align-items:center;">
+          <html:input id="sc-pref-tax-path" type="text" placeholder="可选：指向 collection-taxonomy.md 等规范文件" style="flex:1;padding:4px 6px;"/>
+          <html:button id="sc-pref-btn-browse-tax" type="button">浏览...</html:button>
+          <html:button id="sc-pref-btn-reload-tax" type="button">导入到 Prompt</html:button>
+        </html:div>
+
+        <html:label>Prompt 与框架管理</html:label>
+        <html:div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <html:button id="sc-pref-btn-open-prompt-mgr" type="button" style="font-weight:600;">打开 Prompt 与分类框架管理器...</html:button>
+          <html:span id="sc-pref-tax-status" style="opacity:0.8;font-size:11.5px;"></html:span>
+        </html:div>
+      </html:div>
+    </html:fieldset>
+
+    <!-- 3. LLM Settings -->
+    <html:fieldset style="border:1px solid var(--color-border, rgba(128,128,128,0.3));border-radius:8px;padding:10px 14px;">
+      <html:legend style="font-weight:700;padding:0 6px;">LLM 接口配置（OpenAI-compatible，留空则纯 BM25 离线运行）</html:legend>
+      <html:div style="display:grid;grid-template-columns:180px 1fr;gap:8px 12px;align-items:center;">
+        <html:label>服务预设 (Preset)</html:label>
+        <html:div id="sc-pref-preset-group" style="display:flex;flex-wrap:wrap;gap:5px;">
+          <html:button type="button" class="sc-seg-btn" data-value="deepseek" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">DeepSeek</html:button>
+          <html:button type="button" class="sc-seg-btn" data-value="openai" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">OpenAI</html:button>
+          <html:button type="button" class="sc-seg-btn" data-value="qwen" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">Qwen</html:button>
+          <html:button type="button" class="sc-seg-btn" data-value="openrouter" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">OpenRouter</html:button>
+          <html:button type="button" class="sc-seg-btn" data-value="ollama" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">Ollama 本地</html:button>
+          <html:button type="button" class="sc-seg-btn" data-value="custom" style="padding:4px 10px;border-radius:6px;cursor:pointer;font-size:12px;">Custom</html:button>
+        </html:div>
+
+        <html:label for="sc-pref-llm-baseurl">Base URL</html:label>
+        <html:input id="sc-pref-llm-baseurl" type="text" placeholder="https://api.deepseek.com/v1" style="padding:4px 6px;"/>
+
+        <html:label for="sc-pref-llm-apikey">API Key</html:label>
+        <html:input id="sc-pref-llm-apikey" type="password" placeholder="sk-...（仅存于本地偏好，不写入日志）" style="padding:4px 6px;"/>
+
+        <html:label for="sc-pref-llm-model">Model 名称</html:label>
+        <html:input id="sc-pref-llm-model" type="text" placeholder="deepseek-chat" style="padding:4px 6px;"/>
+
+        <html:label for="sc-pref-llm-temp">Temperature</html:label>
+        <html:input id="sc-pref-llm-temp" type="number" min="0" max="1" step="0.05" style="width:80px;padding:3px 6px;"/>
+
+        <html:label></html:label>
+        <html:div style="display:flex;align-items:center;gap:10px;">
+          <html:button id="sc-pref-btn-test-llm" type="button">测试 LLM 连通性</html:button>
+          <html:span id="sc-pref-conn-status" style="font-size:12px;"></html:span>
+        </html:div>
+      </html:div>
+    </html:fieldset>
+
+    <!-- 4. Multi-Device Cloud Sync -->
+    <html:fieldset style="border:1px solid var(--color-border, rgba(128,128,128,0.3));border-radius:8px;padding:10px 14px;">
+      <html:legend style="font-weight:700;padding:0 6px;">多机云同步（Zotero 原生同步 · 严禁同步 API Key）</html:legend>
+      <html:div style="display:grid;grid-template-columns:180px 1fr;gap:8px 12px;align-items:center;">
+        <html:label></html:label>
+        <html:label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <html:input id="sc-pref-cloud-sync" type="checkbox"/>
+          <html:span>启用 Zotero 原生云同步（通过专用 Note 随 Zotero 账号自动跨机同步，逐目录 LWW 合并）</html:span>
+        </html:label>
+
+        <html:label for="sc-pref-ext-sync-path">外部同步 JSON（可选）</html:label>
+        <html:div style="display:flex;gap:6px;align-items:center;">
+          <html:input id="sc-pref-ext-sync-path" type="text" placeholder="可选：指向 Git 仓库或 iCloud 中的 smart-collections-profile.json" style="flex:1;padding:4px 6px;"/>
+          <html:button id="sc-pref-btn-browse-ext-sync" type="button">浏览...</html:button>
+        </html:div>
+
+        <html:label>同步状态</html:label>
+        <html:div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <html:button id="sc-pref-btn-sync-now" type="button" style="font-weight:600;">立即双向同步</html:button>
+          <html:span id="sc-pref-sync-status" style="font-size:12px;opacity:0.85;"></html:span>
+        </html:div>
+      </html:div>
+    </html:fieldset>
+
+    <!-- 5. Index & Undo History -->
+    <html:fieldset style="border:1px solid var(--color-border, rgba(128,128,128,0.3));border-radius:8px;padding:10px 14px;">
+      <html:legend style="font-weight:700;padding:0 6px;">本地 BM25 索引与近期归档回滚</html:legend>
+      <html:div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <html:div id="sc-pref-index-status" style="font-size:12px;opacity:0.85;"></html:div>
+        <html:button id="sc-pref-btn-rebuild" type="button">重建 BM25 索引</html:button>
+      </html:div>
+      <html:div style="font-weight:600;font-size:12px;margin:6px 0 4px 0;">近期操作记录（支持一键撤销）</html:div>
+      <html:div id="sc-pref-undo-list" style="max-height:160px;overflow-y:auto;padding:4px 6px;border:1px solid var(--color-border, rgba(128,128,128,0.25));border-radius:6px;"></html:div>
+    </html:fieldset>
+
+  </html:div>
+</vbox>
