@@ -352,6 +352,7 @@
   <div class="topbar">
     <h2>第一步 · Collection 信息维护与 Prompt 管理中心</h2>
     <div class="btn-row">
+      <button id="pm-btn-quick-triage" type="button">自由文本归属快查...</button>
       <button id="pm-btn-import-md" type="button">从 Markdown 导入...</button>
       <button id="pm-btn-import-json" type="button">导入 JSON...</button>
       <button id="pm-btn-export-json" type="button">导出 JSON...</button>
@@ -363,7 +364,8 @@
     <button class="tab-btn active" data-tab="collections" type="button">1. Collection 信息与准入规则 (<span id="pm-tab-col-badge">0/0</span>)</button>
     <button class="tab-btn" data-tab="framework" type="button">2. 框架设计逻辑 &amp; System Prompt</button>
     <button class="tab-btn" data-tab="rules" type="button">3. 易混淆边界规则 (<span id="pm-tab-rule-badge">0</span>)</button>
-    <button class="tab-btn" data-tab="preview" type="button">4. 实时 Prompt 预览</button>
+    <button class="tab-btn" data-tab="value" type="button">4. 学习价值标尺 (S/A/B/C)</button>
+    <button class="tab-btn" data-tab="preview" type="button">5. 实时 Prompt 预览</button>
   </div>
 
   <!-- Tab 1 (Default): Per-Collection Spec & Cold-Start Governance -->
@@ -515,7 +517,53 @@
     </div>
   </div>
 
-  <!-- Tab 4: Live Compiled Prompt Preview -->
+  <!-- Tab 4: Learning Value Triage Rubric (S/A/B/C) -->
+  <div id="tab-value" class="tab-panel">
+    <div class="scroll-col">
+      <div class="field-header">
+        <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-weight:700;">
+          <input id="pm-val-enabled" type="checkbox" />
+          <span>启用学习价值评估 v2（分类时做轻量首遍筛选；独立深评按五维原子标尺由程序确定性算分）</span>
+        </label>
+        <button id="pm-btn-reset-value" type="button">恢复默认价值标尺</button>
+      </div>
+      <div class="hint">
+        核心价值观：奖励能改变未来真实判断的知识；同一主张一手永远优先于纯转述；缺证诚实保留「待核」绝不乱扣分。正式 S/A/B/C 分数由程序按五维（认知增益 25% / 机制解释 20% / 论证支撑 20% / 迁移能力 25% / 有效密度 10%）+ 必要条件门控精确计算，与库内重复和旧标签严格解耦。
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div>
+          <div class="field-label" style="margin-bottom:4px;">高价值信号（每行一条 · 推向 S / A）</div>
+          <textarea id="pm-val-high-signals" rows="5" placeholder="例：提出新范式或核心机制突破，且具备扎实消融实验&#10;一线实验室里程碑技术报告，或直接推翻常见行业直觉"></textarea>
+        </div>
+        <div>
+          <div class="field-label" style="margin-bottom:4px;">低价值 / 劝退信号（每行一条 · 推向 B / C）</div>
+          <textarea id="pm-val-low-signals" rows="5" placeholder="例：与库内已有文献高度重叠，仅微调参数或换数据集套壳&#10;营销软文、二手新闻转述或缺乏定量证据的泛泛汇总"></textarea>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div>
+          <div class="field-label" style="margin-bottom:3px;">S 级 · 必精读标准</div>
+          <textarea id="pm-val-tier-s" rows="2"></textarea>
+        </div>
+        <div>
+          <div class="field-label" style="margin-bottom:3px;">A 级 · 值得速览标准</div>
+          <textarea id="pm-val-tier-a" rows="2"></textarea>
+        </div>
+        <div>
+          <div class="field-label" style="margin-bottom:3px;">B 级 · 留档备查标准</div>
+          <textarea id="pm-val-tier-b" rows="2"></textarea>
+        </div>
+        <div>
+          <div class="field-label" style="margin-bottom:3px;">C 级 · 建议跳过标准</div>
+          <textarea id="pm-val-tier-c" rows="2"></textarea>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tab 5: Live Compiled Prompt Preview -->
   <div id="tab-preview" class="tab-panel">
     <div class="btn-row">
       <button id="pm-btn-compile-preview" class="primary" type="button">用当前选中 Zotero 文献编译预览</button>

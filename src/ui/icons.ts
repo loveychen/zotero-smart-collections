@@ -11,7 +11,10 @@ export type IconName =
   | "sliders"
   | "folder"
   | "alert"
-  | "arrowRight";
+  | "arrowRight"
+  | "search"
+  | "award"
+  | "tag";
 
 const ICON_PATHS: Record<IconName, string[]> = {
   sparkles: [
@@ -52,6 +55,15 @@ const ICON_PATHS: Record<IconName, string[]> = {
     "M12 17h.01",
   ],
   arrowRight: ["M5 12h14", "M13 5l7 7-7 7"],
+  search: ["M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z", "M21 21l-4.35-4.35"],
+  award: [
+    "M12 15a6 6 0 1 0 0-12 6 6 0 0 0 0 12z",
+    "M8.21 13.89L7 23l5-3 5 3-1.21-9.12",
+  ],
+  tag: [
+    "M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z",
+    "M7 7h.01",
+  ],
 };
 
 /**

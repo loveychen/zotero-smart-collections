@@ -1,6 +1,7 @@
 import { LLM_PRESETS, type LLMPresetId, type OperationMode } from "../core/types.ts";
 import type { SmartCollectionsService } from "../service.ts";
 import { openPromptManagerDialog } from "./prompt-manager-dialog.ts";
+import { openQuickTriageDialog } from "./quick-triage-dialog.ts";
 
 export class PreferencesPaneUI {
   private paneID: string | null = null;
@@ -51,6 +52,9 @@ export class PreferencesPaneUI {
     const elTopK = byId<HTMLInputElement>("sc-pref-topk");
     const elDebounce = byId<HTMLInputElement>("sc-pref-debounce");
     const elFallbackDir = byId<HTMLInputElement>("sc-pref-fallback-dir");
+    const elEnableValue = byId<HTMLInputElement>("sc-pref-enable-value");
+    const elAutoValueTag = byId<HTMLInputElement>("sc-pref-auto-value-tag");
+    const elValueTagPrefix = byId<HTMLInputElement>("sc-pref-value-tag-prefix");
 
     const elPresetGroup = byId<HTMLElement>("sc-pref-preset-group");
     const elBaseUrl = byId<HTMLInputElement>("sc-pref-llm-baseurl");
@@ -96,6 +100,9 @@ export class PreferencesPaneUI {
     if (elTopK) elTopK.value = String(cfg.topKCandidates);
     if (elDebounce) elDebounce.value = String(cfg.debounceSeconds);
     if (elFallbackDir) elFallbackDir.checked = cfg.allowFullDirectoryFallback;
+    if (elEnableValue) elEnableValue.checked = cfg.enableValueAssessment;
+    if (elAutoValueTag) elAutoValueTag.checked = cfg.autoApplyValueTag;
+    if (elValueTagPrefix) elValueTagPrefix.value = cfg.valueTagPrefix;
 
     styleSegGroup(elPresetGroup, currentPreset);
     if (elBaseUrl) elBaseUrl.value = cfg.llmBaseUrl;
@@ -172,6 +179,9 @@ export class PreferencesPaneUI {
         topKCandidates: Number(elTopK?.value ?? cfg.topKCandidates),
         debounceSeconds: Number(elDebounce?.value ?? cfg.debounceSeconds),
         allowFullDirectoryFallback: Boolean(elFallbackDir?.checked),
+        enableValueAssessment: Boolean(elEnableValue?.checked),
+        autoApplyValueTag: Boolean(elAutoValueTag?.checked),
+        valueTagPrefix: elValueTagPrefix?.value ?? cfg.valueTagPrefix,
         llmPreset: currentPreset,
         llmBaseUrl: elBaseUrl?.value ?? cfg.llmBaseUrl,
         llmApiKey: elApiKey?.value ?? cfg.llmApiKey,
@@ -222,6 +232,9 @@ export class PreferencesPaneUI {
       elTopK,
       elDebounce,
       elFallbackDir,
+      elEnableValue,
+      elAutoValueTag,
+      elValueTagPrefix,
       elBaseUrl,
       elApiKey,
       elModel,
@@ -267,6 +280,14 @@ export class PreferencesPaneUI {
 
     byId<HTMLButtonElement>("sc-pref-btn-open-prompt-mgr")?.addEventListener("click", () => {
       openPromptManagerDialog(this.service);
+    });
+
+    byId<HTMLButtonElement>("sc-pref-btn-open-quick-triage")?.addEventListener("click", () => {
+      openQuickTriageDialog(this.service);
+    });
+
+    byId<HTMLButtonElement>("sc-pref-btn-open-value-rubric")?.addEventListener("click", () => {
+      openPromptManagerDialog(this.service, { initialTab: "value" });
     });
 
     byId<HTMLButtonElement>("sc-pref-btn-reload-tax")?.addEventListener("click", async () => {

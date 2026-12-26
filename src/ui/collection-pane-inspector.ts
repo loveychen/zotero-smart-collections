@@ -8,6 +8,7 @@ import type { SmartCollectionsService } from "../service.ts";
 import { openBatchDialog } from "./batch-dialog.ts";
 import { createSvgIcon, type IconName } from "./icons.ts";
 import { openPromptManagerDialog } from "./prompt-manager-dialog.ts";
+import { openQuickTriageDialog } from "./quick-triage-dialog.ts";
 import { semanticFg, semanticPillStyle, semanticTintBg } from "./theme.ts";
 
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
@@ -465,11 +466,23 @@ export class CollectionPaneInspectorUI {
       isBusy,
       "folder",
     );
+    const btnAssessColVal = mkBtn(
+      "评估价值",
+      "border:1px solid var(--color-border, rgba(128,128,128,0.35));background:transparent;color:inherit;",
+      isBusy,
+      "award",
+    );
     const btnFullMgr = mkBtn(
       "管理中心",
       "border:1px solid var(--color-border, rgba(128,128,128,0.35));background:transparent;color:inherit;",
       false,
       "sliders",
+    );
+    const btnQuickTriage = mkBtn(
+      "文本快查",
+      "border:1px solid var(--color-border, rgba(128,128,128,0.35));background:transparent;color:inherit;",
+      false,
+      "search",
     );
 
     btnToggleEdit.addEventListener("click", () => {
@@ -531,6 +544,27 @@ export class CollectionPaneInspectorUI {
       });
     });
 
+    btnAssessColVal.addEventListener("click", async () => {
+      const cols = this.service.getCollectionsSnapshot();
+      const itemIDs = await this.service.repo.findTargetItemsForBatch({
+        libraryID: Zotero.Libraries.userLibraryID,
+        collections: cols,
+        leafOnly: this.service.getConfig().leafOnly,
+        scope: "collection",
+        collectionID: colNode.id,
+      });
+      if (itemIDs.length === 0) {
+        this.service.showToast("Smart Collections", "当前目录没有可评估的常规文献。");
+        return;
+      }
+      openBatchDialog(this.service, {
+        title: `评估目录「${colNode.name}」学习价值（${itemIDs.length} 篇 · 不改目录）`,
+        itemIDs,
+        defaultForceBM25: false,
+        defaultMode: "value-only",
+      });
+    });
+
     btnFullMgr.addEventListener("click", () => {
       openPromptManagerDialog(this.service, {
         initialTab: "collections",
@@ -538,9 +572,17 @@ export class CollectionPaneInspectorUI {
       });
     });
 
+    btnQuickTriage.addEventListener("click", () => {
+      openQuickTriageDialog(this.service);
+    });
+
     actionsRow.appendChild(btnToggleEdit);
     actionsRow.appendChild(btnAI);
-    if (colNode.itemCount > 0) actionsRow.appendChild(btnOrganize);
+    if (colNode.itemCount > 0) {
+      actionsRow.appendChild(btnOrganize);
+      actionsRow.appendChild(btnAssessColVal);
+    }
+    actionsRow.appendChild(btnQuickTriage);
     actionsRow.appendChild(btnFullMgr);
     header.appendChild(actionsRow);
     container.appendChild(header);

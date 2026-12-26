@@ -4,17 +4,45 @@ import { evaluateRecommendation } from "../src/core/decision-gate.ts";
 import {
   buildLLMPrompt,
   extractJsonObject,
+  parseValueAssessmentObject,
   requestLLMRecommendation,
   sanitizeLLMRecommendation,
 } from "../src/core/llm-client.ts";
-import { buildSmartFulltextExcerpt } from "../src/zotero/extractor.ts";
+import {
+  buildSmartFulltextExcerpt,
+  buildStructuredValueEvidence,
+  extractCleanHtmlDocument,
+  filterNonReferenceSections,
+  inspectTextContamination,
+  splitPlainTextIntoSections,
+} from "../src/zotero/extractor.ts";
+import {
+  buildSemanticChunks,
+  searchFullSections,
+  shouldUseLongDocPipeline,
+} from "../src/core/long-doc-agent.ts";
+import {
+  buildStandaloneValuePromptV2,
+  deriveReadingDecision,
+  finalizeValueAudit,
+  gradeIntrinsicValue,
+  parseValueAuditStrict,
+  type ValueAudit,
+  type ValueEvidence,
+  type ValueLevel,
+} from "../src/core/value-v2.ts";
 import {
   buildOfflineColdStartSpec,
+  buildStandaloneValuePrompt,
   createDefaultPromptProfile,
+  createDefaultValueRubric,
+  formatValueTag,
   importMarkdownIntoProfile,
   isCollectionSpecDrifted,
+  isValueTag,
   normalizePromptProfile,
   parseColdStartSpecJson,
+  parseValueTierFromTags,
   promptProfileToRuleSet,
 } from "../src/core/prompt-manager.ts";
 import {
@@ -468,6 +496,8 @@ describe("LLM Sanitization & Decision Gate", () => {
         user: "usr",
         injectedRuleCount: 0,
         includedFullDirectory: false,
+        includedValueRubric: false,
+        closestItemKeys: [],
         estimatedTokens: 10,
       },
       validKeys: new Set(["LEAF0001", "LEAF0002"]),
@@ -691,5 +721,362 @@ describe("LLM Sanitization & Decision Gate", () => {
     expect(Object.keys(decoded!.profile.collectionSpecs).length).toBe(61);
     expect(decoded!.profile.frameworkDesignLogic).toBe("Framework <A & B> orthogonality rules");
     expect(decoded!.profile.disambiguationRules.length).toBe(1);
+  });
+
+  it("isolates Stage-2 value_hint from filing neighbors, formats value tags, and syncs valueRubric via LWW", () => {
+    const profile = createDefaultPromptProfile();
+    profile.valueRubric = {
+      ...createDefaultValueRubric(),
+      highValueSignals: ["能够改写默认判断的机制性理解"],
+      lowValueSignals: ["仅有口号或无因果解释的清单"],
+      updatedAt: "2026-12-26T12:00:00.000Z",
+    };
+
+    const cols: CollectionNode[] = [
+      {
+        id: 2,
+        key: "LEAF0001",
+        name: "agent-memory",
+        parentKey: null,
+        path: "agent-memory",
+        depth: 0,
+        isLeaf: true,
+        itemCount: 30,
+        libraryID: 1,
+      },
+    ];
+
+    const prompt = buildLLMPrompt({
+      item: makeItem({
+        key: "__FREE_TEXT__",
+        title: "Frozen Experience Memory for Autonomous Exploration",
+        abstractNote:
+          "Separating broad exploration from frozen memory evaluation prevents bad verification from polluting downstream inference.",
+      }),
+      candidates: [
+        {
+          collectionKey: "LEAF0001",
+          collectionName: "agent-memory",
+          path: "agent-memory",
+          isLeaf: true,
+          itemCount: 30,
+          channelAScore: 10,
+          channelARank: 1,
+          channelBScore: 9,
+          channelBRank: 1,
+          rrfScore: 0.03,
+          finalRank: 1,
+          exemplars: [
+            { itemKey: "EXIST888", title: "LongMemEval Memory Framework", year: "2025", score: 12.4 },
+          ],
+        },
+      ],
+      allTargetCollections: cols,
+      rules: promptProfileToRuleSet(profile, cols),
+      promptProfile: profile,
+      config: { ...DEFAULT_CONFIG, enableValueAssessment: true },
+    });
+
+    expect(prompt.includedValueRubric).toBe(true);
+    expect(prompt.system).toContain("value_hint");
+    expect(prompt.system).toContain("不得据此断言价值、重复或被替代");
+    expect(prompt.user).toContain("Value Hint Target Segments");
+    expect(prompt.targetEvidence).toBeDefined();
+
+    // Valid Stage-2 response with v2 value_hint passes verbatim quote verification
+    const parsed = extractJsonObject(`{
+      "primary": {"key": "LEAF0001", "reason": "Matches agent memory"},
+      "secondary": [],
+      "confidence": 0.91,
+      "needs_review": false,
+      "suggested_tags": [],
+      "value_hint": {
+        "source": {
+          "genre": "research",
+          "origin": "primary",
+          "basis": {
+            "text": "标题与摘要表明为针对自主探索记忆机制的原创研究",
+            "refs": [{"id": "abs_01", "quote": "Separating broad exploration from frozen memory evaluation"}]
+          }
+        },
+        "lesson": {
+          "text": "作者提出将探索期记忆构建与推理期冻结分离，可避免验证失误污染下游执行",
+          "refs": [{"id": "abs_01", "quote": "prevents bad verification from polluting downstream inference"}]
+        },
+        "question": "探索期验证器如何区分形式产物生成与业务目标真正完成？"
+      }
+    }`);
+    const sanitized = sanitizeLLMRecommendation(
+      parsed,
+      new Set(["LEAF0001"]),
+      3,
+      undefined,
+      prompt.targetEvidence,
+    );
+    expect(sanitized.primary?.key).toBe("LEAF0001");
+    expect(sanitized.valueHint?.source.origin).toBe("primary");
+    expect(sanitized.valueHint?.lesson?.text).toContain("冻结分离");
+
+    // Malformed value_hint is isolated without breaking valid collection recommendation
+    const badHintParsed = extractJsonObject(`{
+      "primary": {"key": "LEAF0001", "reason": "Matches agent memory"},
+      "secondary": [],
+      "confidence": 0.9,
+      "needs_review": false,
+      "suggested_tags": [],
+      "value_hint": {"tier": "S", "score": 99}
+    }`);
+    const sanitizedBadHint = sanitizeLLMRecommendation(
+      badHintParsed,
+      new Set(["LEAF0001"]),
+      3,
+      undefined,
+      prompt.targetEvidence,
+    );
+    expect(sanitizedBadHint.primary?.key).toBe("LEAF0001");
+    expect(sanitizedBadHint.valueHint).toBeUndefined();
+
+    // Legacy parser strict fixes: rejects "Banana", enforces empty whitelist, aligns tier/score
+    expect(
+      parseValueAssessmentObject({ tier: "Banana", score: 97, compared_keys: ["FAKE"] }, new Set()),
+    ).toBeUndefined();
+    const fixedLegacy = parseValueAssessmentObject(
+      { tier: "B", score: 97, verdict: "test", compared_keys: ["FAKE"] },
+      new Set(),
+    );
+    expect(fixedLegacy?.score).toBe(67);
+    expect(fixedLegacy?.comparedItemKeys).toEqual([]);
+
+    // Value tag formatting & parsing
+    const tagS = formatValueTag("S", "val/");
+    expect(tagS).toBe("val/S-必精读");
+    expect(isValueTag(tagS, "val/")).toBe(true);
+    expect(isValueTag("agent-memory", "val/")).toBe(false);
+    expect(parseValueTierFromTags(["agent", "val/A-值得速览"], "val/")).toBe("A");
+
+    // ValueRubric LWW sync merge & Sync Note HTML round-trip
+    const localOld = createDefaultPromptProfile();
+    localOld.valueRubric = {
+      ...createDefaultValueRubric(),
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    };
+    const merged = mergePromptProfiles(localOld, profile);
+    expect(merged.changedLocal).toBe(true);
+    expect(merged.merged.valueRubric?.highValueSignals).toEqual([
+      "能够改写默认判断的机制性理解",
+    ]);
+
+    const syncHtml = encodeSyncNoteHtml({
+      format: "zotero-smart-collections-sync",
+      version: 1,
+      syncedAt: "2026-12-26T12:05:00.000Z",
+      profile,
+    });
+    const roundTrip = decodeSyncNoteHtml(syncHtml);
+    expect(roundTrip?.profile.valueRubric?.highValueSignals).toEqual([
+      "能够改写默认判断的机制性理解",
+    ]);
+  });
+
+  it("extracts clean HTML past >120KB CSS dumps, recognizes arXiv /abs/ pages, and preserves post-Reference Appendices", () => {
+    // 1) Regression for 120KB CSS leak: huge <style> before real article text MUST be completely stripped
+    const hugeCss = "a{color:red;margin:0;padding:0;}".repeat(5000); // ~160KB of CSS
+    const htmlWithHugeCss = `<html><head><style>${hugeCss}</style></head><body><article><h2>3.2 Method</h2><p>Curriculum, Actor, and Verifier separate exploration from frozen memory evaluation.</p></article></body></html>`;
+    const parsed = extractCleanHtmlDocument(htmlWithHugeCss);
+    expect(parsed.text).toContain("Curriculum, Actor, and Verifier");
+    expect(parsed.text).not.toContain("a{color:red");
+
+    // 2) arXiv /abs/ page must be classified as abstract-only, never treated as full body
+    const arxivAbsHtml = `<html><head><title>[2609.15364] RSIAgent</title></head><body><blockquote class="abstract">Abstract: We study autonomous exploration for recursive self-improvement.</blockquote></body></html>`;
+    const parsedAbs = extractCleanHtmlDocument(arxivAbsHtml, "https://arxiv.org/abs/2609.15364");
+    expect(parsedAbs.isAbstractOnlyPage).toBe(true);
+    expect(parsedAbs.text).toContain("autonomous exploration");
+
+    // 3) Contamination detector catches raw CSS dumps without false-positiving clean prose
+    const rawCssDump = "div.card{display:flex;color:#fff;margin:4px;}".repeat(40);
+    const checkCss = inspectTextContamination(rawCssDump);
+    expect(checkCss.clean).toBe(false);
+    expect(checkCss.issues).toContain("css");
+
+    // 4) Section-aware evidence drops References but PRESERVES Appendix sections!
+    const ev = buildStructuredValueEvidence({
+      title: "RSIAgent",
+      itemType: "preprint",
+      creators: ["Author A"],
+      publicationTitle: "arXiv",
+      date: "2026",
+      abstractNote: "We study autonomous exploration with frozen memory.",
+      bodySections: [
+        { locator: "1. Introduction", text: "Introduction text discussing exploration bottlenecks. ".repeat(15) },
+        { locator: "3.2 Method", text: "Curriculum and Verifier agents separate exploration and frozen evaluation. ".repeat(20) },
+        { locator: "References", text: "[1] Someone 2024. [2] Someone else 2025. ".repeat(30) },
+        { locator: "Appendix A. Ablation Protocol", text: "Four OSWorld tasks were selected from prior improved exploration logs. ".repeat(15) },
+      ],
+      issues: [],
+    });
+    expect(ev.coverage).toBe("sufficient");
+    const locs = ev.segments.map((s) => s.locator);
+    expect(locs).not.toContain("References");
+    expect(locs.some((l) => l.includes("Appendix A"))).toBe(true);
+  });
+
+  it("enforces deterministic 5-axis grading, monotonicity, verbatim quote verification, and primary-over-retelling priority", () => {
+    // 1) Exhaustive check across all 5^5 = 3,125 axis combinations: bounds & monotonicity
+    const levels: ValueLevel[] = [1, 2, 3, 4, 5];
+    for (const g of levels) {
+      for (const m of levels) {
+        for (const w of levels) {
+          for (const t of levels) {
+            for (const d of levels) {
+              const r = gradeIntrinsicValue("sufficient", {
+                gain: g,
+                mechanism: m,
+                warrant: w,
+                transfer: t,
+                density: d,
+              });
+              expect(r.state).toBe("rated");
+              if (r.state === "rated") {
+                expect(r.score).toBeGreaterThanOrEqual(0);
+                expect(r.score).toBeLessThanOrEqual(100);
+                if (w === 1) expect(r.score).toBeLessThanOrEqual(44);
+                if (w === 2) expect(r.score).toBeLessThanOrEqual(67);
+                if (r.tier === "S") {
+                  expect(g).toBeGreaterThanOrEqual(4);
+                  expect(t).toBeGreaterThanOrEqual(4);
+                  expect(w).toBeGreaterThanOrEqual(4);
+                  expect(m).toBeGreaterThanOrEqual(3);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2) Reference anchor scores match v2 design
+    const rsiRef = gradeIntrinsicValue("sufficient", { gain: 4, mechanism: 5, warrant: 3, transfer: 4, density: 4 });
+    expect(rsiRef.state === "rated" && `${rsiRef.tier} ${rsiRef.score}`).toBe("A 75");
+
+    const sreRef = gradeIntrinsicValue("sufficient", { gain: 5, mechanism: 4, warrant: 4, transfer: 5, density: 4 });
+    expect(sreRef.state === "rated" && `${sreRef.tier} ${sreRef.score}`).toBe("S 88");
+
+    const weakSupport = gradeIntrinsicValue("sufficient", { gain: 5, mechanism: 5, warrant: 2, transfer: 5, density: 5 });
+    expect(weakSupport.state === "rated" && `${weakSupport.tier} ${weakSupport.score}`).toBe("B 67");
+
+    // 3) Insufficient coverage MUST produce honest pending state (never fake low score)
+    const absOnly = gradeIntrinsicValue("abstract", { gain: null, mechanism: null, warrant: null, transfer: null, density: null });
+    expect(absOnly.state).toBe("pending");
+
+    // 4) Standalone v2 prompt enforces strict isolation & verbatim quote validation
+    const ev: ValueEvidence = {
+      coverage: "sufficient",
+      issues: [],
+      segments: [
+        { id: "meta_01", kind: "meta", locator: "Metadata", text: "Title: RSIAgent\nType: preprint" },
+        { id: "abs_01", kind: "abstract", locator: "Abstract", text: "We propose broad-then-deep exploration with frozen memory." },
+        {
+          id: "body_01",
+          kind: "body",
+          locator: "§3.2 Exploration & Frozen Memory",
+          text: "Curriculum Agent runs broad exploration before deep focus. Verifier may confirm artifact creation without verifying task completion, polluting memory.",
+        },
+      ],
+    };
+    const v2Prompt = buildStandaloneValuePromptV2({ title: "RSIAgent", itemType: "preprint", evidence: ev });
+    expect(v2Prompt.system).not.toContain("Closest Existing Papers");
+    expect(v2Prompt.user).toContain("body_01");
+
+    // Rejects fabricated quote & computed tier/score fields
+    expect(() =>
+      parseValueAuditStrict({ tier: "A", score: 75, source: { genre: "research", origin: "primary", basis: null } }),
+    ).toThrow(/computed fields/);
+
+    const fabricatedAudit: ValueAudit = {
+      source: { genre: "research", origin: "primary", basis: { text: "arXiv 原创研究", refs: [{ id: "meta_01", quote: "Title: RSIAgent" }] } },
+      lesson: { text: "区分产物生成与任务完成验证", refs: [{ id: "body_01", quote: "fabricated text not in segment" }] },
+      question: null,
+      marks: { gain: null, mechanism: null, warrant: null, transfer: null, density: null },
+      limitation: null,
+    };
+    expect(() => finalizeValueAudit(fabricatedAudit, ev)).toThrow(/unsupported quote/);
+
+    // 5) Reading decision iron law: primary source NEVER demoted by retellings; retelling jumps to primary
+    const retellingDecision = deriveReadingDecision({
+      snapshot: null,
+      relation: {
+        scope: "library:1",
+        scannedAt: "2026-12-26T16:00:00Z",
+        indexVersion: "v1",
+        search: "complete_id",
+        uniqueInScope: false,
+        edges: [
+          {
+            to: { libraryID: 1, itemKey: "ORIG0001", title: "RSIAgent Original Paper", year: "2026" },
+            claim: "对方为原始论文",
+            reason: "引用 arXiv:2609.15364",
+            locators: ["Content", "arXiv ID"],
+            kind: "redundant_retelling",
+            check: "id_verified",
+          },
+        ],
+      },
+    });
+    expect(retellingDecision.action).toBe("inspect_original");
+    expect(retellingDecision.preferredItem?.itemKey).toBe("ORIG0001");
+  });
+
+  it("filters TOC page lines and repeated chart legends (e.g. '4 Neon') and chunks/searches long documents cleanly", () => {
+    const noisyReport = [
+      "MiniMax-M4: Scaling Model Intelligence Under Compute Constraints",
+      "4 Neon",
+      "Gemini",
+      "4 Neon",
+      "Gemini",
+      "4 Neon",
+      "Gemini",
+      "1 Introduction 3",
+      "2 Architecture 4",
+      "2.1 MiniMax Sparse Attention 2 (MSA2) . . . . . . . . . . . . . 4",
+      "3 General Infrastructures 11",
+      "7 Conclusion, Limitations, and Future Directions 64",
+      "Appendix 75",
+      "1. Introduction",
+      "We introduce MiniMax-M4 with 2.74T total parameters and 66B active parameters. ".repeat(120),
+      "2.1. MiniMax Sparse Attention 2 (MSA2)",
+      "MSA2 applies hierarchical sparse block selection across all attention layers to cut KV bandwidth. ".repeat(140),
+      "3.1. System Design for MSA2",
+      "Selecting fewer tokens does not necessarily make sparse attention fast without fused kernel scheduling and MFlashKV SSD offloading. ".repeat(150),
+      "6.3. Multi-Teacher On-Policy Distillation",
+      "Staged horizon expansion prevents distribution drift during online multi-teacher RL distillation. ".repeat(140),
+      "References",
+      "Some Ref 2025. ".repeat(80),
+      "Appendix A. Ablation Tables",
+      "Table 12 reports controlled ablation of MFlashKV latency under 1M context and 64 concurrency. ".repeat(80),
+    ].join("\n");
+
+    const sections = filterNonReferenceSections(splitPlainTextIntoSections(noisyReport));
+    const locs = sections.map((s) => s.locator);
+
+    // Must NOT include chart legend "4 Neon" or TOC lines ("2 Architecture 4", "Appendix 75") or References
+    expect(locs).not.toContain("4 Neon");
+    expect(locs.some((l) => /Architecture 4$/.test(l))).toBe(false);
+    expect(locs.some((l) => /Appendix 75$/.test(l))).toBe(false);
+    expect(locs).not.toContain("References");
+
+    // Must include real technical sections + post-Reference Appendix
+    expect(locs.some((l) => l.includes("2.1. MiniMax Sparse Attention 2"))).toBe(true);
+    expect(locs.some((l) => l.includes("3.1. System Design for MSA2"))).toBe(true);
+    expect(locs.some((l) => l.includes("Appendix A"))).toBe(true);
+
+    // Long document pipeline trigger, semantic chunking, and full-document search
+    expect(shouldUseLongDocPipeline(sections)).toBe(true);
+    const { chunks, bodySegments } = buildSemanticChunks(sections, 4, 6000);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    expect(bodySegments.length).toBeGreaterThanOrEqual(4);
+
+    const hits = searchFullSections(sections, "MFlashKV latency", 3, 600);
+    expect(hits.length).toBeGreaterThanOrEqual(1);
+    expect(hits[0]!.locator).toContain("Appendix A");
   });
 });

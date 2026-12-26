@@ -217,6 +217,8 @@ export function evaluateRecommendation(input: DecisionInput): RecommendationResu
     confidence: llm.confidence,
     gateReasons,
     suggestedTags: llm.suggestedTags,
+    valueHint: llm.valueHint,
+    valueAssessment: llm.valueAssessment,
     possibleDuplicate: bm25.possibleDuplicate,
     insufficientContent: bm25.insufficientContent,
     existingLeafKeys,

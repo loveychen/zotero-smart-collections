@@ -1,8 +1,10 @@
 import {
   DEFAULT_FRAMEWORK_DESIGN_LOGIC,
   DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+  DEFAULT_VALUE_RUBRIC,
   isCollectionSpecPopulated,
   normalizePromptProfile,
+  normalizeValueRubric,
 } from "./prompt-manager.ts";
 import type { CollectionSpec, PromptProfile } from "./types.ts";
 
@@ -41,11 +43,21 @@ function isProfileEffectivelyEmpty(p: PromptProfile): boolean {
   const defaultTpl =
     !p.systemPromptTemplate.trim() ||
     p.systemPromptTemplate.trim() === DEFAULT_SYSTEM_PROMPT_TEMPLATE.trim();
+  const rubric = normalizeValueRubric(p.valueRubric);
+  const defaultRubric =
+    !rubric.updatedAt &&
+    JSON.stringify({
+      enabled: rubric.enabled,
+      highValueSignals: rubric.highValueSignals,
+      lowValueSignals: rubric.lowValueSignals,
+      tierGuidelines: rubric.tierGuidelines,
+    }) === JSON.stringify(DEFAULT_VALUE_RUBRIC);
   return (
     populatedSpecs.length === 0 &&
     p.disambiguationRules.length === 0 &&
     defaultFramework &&
-    defaultTpl
+    defaultTpl &&
+    defaultRubric
   );
 }
 
@@ -194,6 +206,21 @@ export function mergePromptProfiles(
     ? remote.descriptionInjectionMode
     : local.descriptionInjectionMode;
 
+  const lRubric = normalizeValueRubric(local.valueRubric);
+  const rRubric = normalizeValueRubric(remote.valueRubric);
+  let valueRubric = lRubric;
+  if (JSON.stringify(lRubric) !== JSON.stringify(rRubric)) {
+    const lRubTs = lRubric.updatedAt || "";
+    const rRubTs = rRubric.updatedAt || "";
+    if (rRubTs > lRubTs || (rRubTs === lRubTs && remoteIsNewerOverall)) {
+      valueRubric = rRubric;
+      changedLocal = true;
+    } else {
+      valueRubric = lRubric;
+      changedRemote = true;
+    }
+  }
+
   if (descriptionInjectionMode !== local.descriptionInjectionMode) changedLocal = true;
   if (descriptionInjectionMode !== remote.descriptionInjectionMode) changedRemote = true;
 
@@ -210,6 +237,7 @@ export function mergePromptProfiles(
     collectionSpecs: mergedSpecs,
     disambiguationRules,
     descriptionInjectionMode,
+    valueRubric,
     importedFromPath: local.importedFromPath || remote.importedFromPath,
   };
 

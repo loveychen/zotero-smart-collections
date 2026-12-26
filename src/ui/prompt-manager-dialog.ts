@@ -1,4 +1,5 @@
 import {
+  createDefaultValueRubric,
   createEmptyCollectionSpec,
   DEFAULT_FRAMEWORK_DESIGN_LOGIC,
   DEFAULT_SYSTEM_PROMPT_TEMPLATE,
@@ -6,6 +7,7 @@ import {
   isCollectionSpecDrifted,
   isCollectionSpecPopulated,
   normalizePromptProfile,
+  normalizeValueRubric,
 } from "../core/prompt-manager.ts";
 import type {
   CollectionNode,
@@ -14,10 +16,11 @@ import type {
   PromptProfile,
 } from "../core/types.ts";
 import type { SmartCollectionsService } from "../service.ts";
+import { openQuickTriageDialog } from "./quick-triage-dialog.ts";
 import { syncDialogTheme } from "./theme.ts";
 
 export interface PromptManagerOpenOptions {
-  initialTab?: "collections" | "framework" | "rules" | "preview";
+  initialTab?: "collections" | "framework" | "rules" | "value" | "preview";
   initialCollectionKey?: string;
 }
 
@@ -124,7 +127,16 @@ export function initPromptManagerWindow(win: Window): void {
   const elRuleCriteria = byId<HTMLTextAreaElement>("pm-rule-criteria");
   const btnDelRule = byId<HTMLButtonElement>("pm-btn-del-rule");
 
-  // Tab 4: Preview
+  // Tab 4: Learning Value Triage Rubric
+  const elValEnabled = byId<HTMLInputElement>("pm-val-enabled");
+  const elValHigh = byId<HTMLTextAreaElement>("pm-val-high-signals");
+  const elValLow = byId<HTMLTextAreaElement>("pm-val-low-signals");
+  const elValS = byId<HTMLTextAreaElement>("pm-val-tier-s");
+  const elValA = byId<HTMLTextAreaElement>("pm-val-tier-a");
+  const elValB = byId<HTMLTextAreaElement>("pm-val-tier-b");
+  const elValC = byId<HTMLTextAreaElement>("pm-val-tier-c");
+
+  // Tab 5: Preview
   const elPreviewMeta = byId<HTMLElement>("pm-preview-meta");
   const elPreviewSys = byId<HTMLElement>("pm-preview-system");
   const elPreviewUser = byId<HTMLElement>("pm-preview-user");
@@ -697,7 +709,57 @@ export function initPromptManagerWindow(win: Window): void {
     }
   });
 
+  // --- Tab 4: Learning Value Triage Rubric ---
+  const syncValueTabFromDraft = (): void => {
+    const r = normalizeValueRubric(draft.valueRubric);
+    if (elValEnabled) elValEnabled.checked = r.enabled;
+    if (elValHigh) elValHigh.value = r.highValueSignals.join("\n");
+    if (elValLow) elValLow.value = r.lowValueSignals.join("\n");
+    if (elValS) elValS.value = r.tierGuidelines.S;
+    if (elValA) elValA.value = r.tierGuidelines.A;
+    if (elValB) elValB.value = r.tierGuidelines.B;
+    if (elValC) elValC.value = r.tierGuidelines.C;
+  };
+  syncValueTabFromDraft();
+
+  const onValueRubricEdited = (): void => {
+    const base = createDefaultValueRubric();
+    draft.valueRubric = {
+      enabled: Boolean(elValEnabled?.checked),
+      highValueSignals: linesToArray(elValHigh?.value ?? ""),
+      lowValueSignals: linesToArray(elValLow?.value ?? ""),
+      tierGuidelines: {
+        S: elValS?.value.trim() || base.tierGuidelines.S,
+        A: elValA?.value.trim() || base.tierGuidelines.A,
+        B: elValB?.value.trim() || base.tierGuidelines.B,
+        C: elValC?.value.trim() || base.tierGuidelines.C,
+      },
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  elValEnabled?.addEventListener("change", onValueRubricEdited);
+  elValHigh?.addEventListener("input", onValueRubricEdited);
+  elValLow?.addEventListener("input", onValueRubricEdited);
+  elValS?.addEventListener("input", onValueRubricEdited);
+  elValA?.addEventListener("input", onValueRubricEdited);
+  elValB?.addEventListener("input", onValueRubricEdited);
+  elValC?.addEventListener("input", onValueRubricEdited);
+
+  byId<HTMLButtonElement>("pm-btn-reset-value")?.addEventListener("click", () => {
+    draft.valueRubric = {
+      ...createDefaultValueRubric(),
+      updatedAt: new Date().toISOString(),
+    };
+    syncValueTabFromDraft();
+    setStatus("已恢复默认学习价值标尺（点击「保存并同步 BM25」生效并云同步）。");
+  });
+
   // --- Topbar actions ---
+  byId<HTMLButtonElement>("pm-btn-quick-triage")?.addEventListener("click", () => {
+    openQuickTriageDialog(service);
+  });
+
   byId<HTMLButtonElement>("pm-btn-import-md")?.addEventListener("click", () => {
     try {
       const fp = Components.classes["@mozilla.org/filepicker;1"].createInstance(
@@ -755,6 +817,7 @@ export function initPromptManagerWindow(win: Window): void {
           const parsed = normalizePromptProfile(JSON.parse(raw) as Partial<PromptProfile>);
           draft = parsed;
           syncTab2FromDraft();
+          syncValueTabFromDraft();
           renderColList();
           renderColEditor();
           selectedRuleIdx = draft.disambiguationRules.length > 0 ? 0 : -1;

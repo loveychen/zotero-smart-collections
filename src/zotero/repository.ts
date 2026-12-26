@@ -1,4 +1,10 @@
-import type { CollectionNode, ItemDocument, UndoRecord } from "../core/types.ts";
+import { formatValueTag, isValueTag } from "../core/prompt-manager.ts";
+import type {
+  CollectionNode,
+  ItemDocument,
+  UndoRecord,
+  ValueTier,
+} from "../core/types.ts";
 import { extractItemDocument } from "./extractor.ts";
 
 export interface LibraryCollectionsSnapshot {
@@ -209,6 +215,8 @@ export class ZoteroRepository {
     mode: "append" | "replace";
     removeNonLeafKeys?: boolean;
     addTag?: string;
+    valueTier?: ValueTier | null;
+    valueTagPrefix?: string;
     source: UndoRecord["source"];
     insideTransaction?: boolean;
   }): Promise<UndoRecord | null> {
@@ -219,6 +227,8 @@ export class ZoteroRepository {
       mode,
       removeNonLeafKeys = false,
       addTag,
+      valueTier,
+      valueTagPrefix = "val/",
       source,
       insideTransaction = false,
     } = params;
@@ -236,11 +246,12 @@ export class ZoteroRepository {
     const targetSet = new Set(
       targetCollectionKeys.filter((k) => collections.keyToId.has(k)),
     );
-    if (targetSet.size === 0) return null;
+    if (targetSet.size === 0 && valueTier === undefined) return null;
 
     const addedKeys: string[] = [];
     const removedKeys: string[] = [];
     const addedTags: string[] = [];
+    const removedTags: string[] = [];
 
     this.selfMutatingIds.add(itemID);
     try {
@@ -252,7 +263,7 @@ export class ZoteroRepository {
         }
       }
 
-      if (mode === "replace") {
+      if (targetSet.size > 0 && mode === "replace") {
         for (const k of currentKeys) {
           if (!targetSet.has(k)) {
             const cid = collections.keyToId.get(k);
@@ -262,7 +273,7 @@ export class ZoteroRepository {
             }
           }
         }
-      } else if (removeNonLeafKeys) {
+      } else if (targetSet.size > 0 && removeNonLeafKeys) {
         for (const k of currentKeys) {
           const node = collections.byKey.get(k);
           if (node && !node.isLeaf && !targetSet.has(k)) {
@@ -281,7 +292,29 @@ export class ZoteroRepository {
         }
       }
 
-      if (addedKeys.length === 0 && removedKeys.length === 0 && addedTags.length === 0) {
+      if (valueTier !== undefined) {
+        const nextValTag = valueTier ? formatValueTag(valueTier, valueTagPrefix) : null;
+        const existingTags: string[] = (item.getTags?.() ?? [])
+          .map((t: any) => String(t?.tag ?? ""))
+          .filter(Boolean);
+        for (const t of existingTags) {
+          if (isValueTag(t, valueTagPrefix) && t !== nextValTag) {
+            item.removeTag(t);
+            removedTags.push(t);
+          }
+        }
+        if (nextValTag && !item.hasTag?.(nextValTag)) {
+          item.addTag(nextValTag);
+          addedTags.push(nextValTag);
+        }
+      }
+
+      if (
+        addedKeys.length === 0 &&
+        removedKeys.length === 0 &&
+        addedTags.length === 0 &&
+        removedTags.length === 0
+      ) {
         return null;
       }
 
@@ -299,12 +332,148 @@ export class ZoteroRepository {
         addedCollectionKeys: addedKeys,
         removedCollectionKeys: removedKeys,
         addedTags,
+        ...(removedTags.length > 0 ? { removedTags } : {}),
         timestamp: new Date().toISOString(),
         source,
       };
     } finally {
       setTimeout(() => this.selfMutatingIds.delete(itemID), 1200);
     }
+  }
+
+  /**
+   * Apply or clear a mutually exclusive learning-value tag (e.g. val/S-必精读) via saveTx.
+   */
+  async applyValueTag(params: {
+    itemID: number;
+    tier: ValueTier | null;
+    valueTagPrefix?: string;
+    insideTransaction?: boolean;
+  }): Promise<UndoRecord | null> {
+    const {
+      itemID,
+      tier,
+      valueTagPrefix = "val/",
+      insideTransaction = false,
+    } = params;
+
+    const item = await Zotero.Items.getAsync(itemID);
+    if (!item || !item.isRegularItem?.() || item.deleted) return null;
+
+    const nextTag = tier ? formatValueTag(tier, valueTagPrefix) : null;
+    const existingTags: string[] = (item.getTags?.() ?? [])
+      .map((t: any) => String(t?.tag ?? ""))
+      .filter(Boolean);
+
+    const addedTags: string[] = [];
+    const removedTags: string[] = [];
+
+    this.selfMutatingIds.add(itemID);
+    try {
+      for (const t of existingTags) {
+        if (isValueTag(t, valueTagPrefix) && t !== nextTag) {
+          item.removeTag(t);
+          removedTags.push(t);
+        }
+      }
+      if (nextTag && !item.hasTag?.(nextTag)) {
+        item.addTag(nextTag);
+        addedTags.push(nextTag);
+      }
+
+      if (addedTags.length === 0 && removedTags.length === 0) return null;
+
+      if (insideTransaction) {
+        await item.save();
+      } else {
+        await item.saveTx();
+      }
+
+      return {
+        id: `undo-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        itemID,
+        itemKey: String(item.key),
+        itemTitle: String(item.getField("title", false, true) ?? ""),
+        addedCollectionKeys: [],
+        removedCollectionKeys: [],
+        addedTags,
+        ...(removedTags.length > 0 ? { removedTags } : {}),
+        timestamp: new Date().toISOString(),
+        source: "value-tag",
+      };
+    } finally {
+      setTimeout(() => this.selfMutatingIds.delete(itemID), 1200);
+    }
+  }
+
+  /**
+   * Create a new regular Zotero item directly from free-text triage input,
+   * optionally filing it into chosen collections and tagging its value tier.
+   */
+  async createItemFromFreeText(params: {
+    libraryID: number;
+    title: string;
+    content: string;
+    url?: string;
+    collectionKeys: string[];
+    collections: LibraryCollectionsSnapshot;
+    valueTier?: ValueTier | null;
+    valueTagPrefix?: string;
+  }): Promise<{ itemID: number; itemKey: string; title: string }> {
+    const {
+      libraryID,
+      title,
+      content,
+      url,
+      collectionKeys,
+      collections,
+      valueTier,
+      valueTagPrefix = "val/",
+    } = params;
+
+    const cleanUrl = url?.trim() ?? "";
+    const itemType = cleanUrl ? "webpage" : "document";
+    const item = new Zotero.Item(itemType);
+    item.libraryID = libraryID;
+
+    const cleanTitle =
+      title.trim() ||
+      content
+        .trim()
+        .split(/\r?\n/)[0]
+        ?.slice(0, 96)
+        .trim() ||
+      "Untitled Triage Note";
+
+    item.setField("title", cleanTitle);
+    if (content.trim()) {
+      item.setField("abstractNote", content.trim().slice(0, 12000));
+    }
+    if (cleanUrl) {
+      item.setField("url", cleanUrl);
+    }
+
+    for (const k of collectionKeys) {
+      const cid = collections.keyToId.get(k);
+      if (cid !== undefined) {
+        item.addToCollection(cid);
+      }
+    }
+
+    if (valueTier) {
+      item.addTag(formatValueTag(valueTier, valueTagPrefix));
+    }
+
+    const savedId = await item.saveTx();
+    const numericId = Number(item.id || savedId);
+    this.selfMutatingIds.add(numericId);
+    setTimeout(() => this.selfMutatingIds.delete(numericId), 1500);
+
+    return {
+      itemID: numericId,
+      itemKey: String(item.key),
+      title: cleanTitle,
+    };
   }
 
   /**
@@ -372,6 +541,11 @@ export class ZoteroRepository {
       for (const t of record.addedTags) {
         if (item.hasTag?.(t)) {
           item.removeTag(t);
+        }
+      }
+      for (const t of record.removedTags ?? []) {
+        if (!item.hasTag?.(t)) {
+          item.addTag(t);
         }
       }
       await item.saveTx();

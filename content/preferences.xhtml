@@ -78,7 +78,32 @@
         <html:label>Prompt 与框架管理</html:label>
         <html:div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <html:button id="sc-pref-btn-open-prompt-mgr" type="button" style="font-weight:600;">打开 Prompt 与分类框架管理器...</html:button>
+          <html:button id="sc-pref-btn-open-quick-triage" type="button">自由文本归属快查...</html:button>
           <html:span id="sc-pref-tax-status" style="opacity:0.8;font-size:11.5px;"></html:span>
+        </html:div>
+      </html:div>
+    </html:fieldset>
+
+    <!-- 2.5 Learning Value Triage -->
+    <html:fieldset style="border:1px solid var(--color-border, rgba(128,128,128,0.3));border-radius:8px;padding:10px 14px;">
+      <html:legend style="font-weight:700;padding:0 6px;">单篇学习价值评估（S 必精读 / A 速览 / B 备查 / C 跳过）</html:legend>
+      <html:div style="display:grid;grid-template-columns:180px 1fr;gap:8px 12px;align-items:center;">
+        <html:label></html:label>
+        <html:label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <html:input id="sc-pref-enable-value" type="checkbox"/>
+          <html:span>在分类 LLM 请求中合并评估单篇学习价值与相对库内增量（零额外请求）</html:span>
+        </html:label>
+
+        <html:label></html:label>
+        <html:label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <html:input id="sc-pref-auto-value-tag" type="checkbox"/>
+          <html:span>自动归档或批量应用时，默认同步写入价值标签（如 val/S-必精读）</html:span>
+        </html:label>
+
+        <html:label for="sc-pref-value-tag-prefix">价值标签前缀</html:label>
+        <html:div style="display:flex;align-items:center;gap:8px;">
+          <html:input id="sc-pref-value-tag-prefix" type="text" placeholder="val/" style="width:120px;padding:4px 6px;"/>
+          <html:button id="sc-pref-btn-open-value-rubric" type="button">自定义价值标尺 (S/A/B/C)...</html:button>
         </html:div>
       </html:div>
     </html:fieldset>

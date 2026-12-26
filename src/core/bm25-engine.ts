@@ -73,7 +73,10 @@ function extractYear(dateStr: string): string {
 function cleanTags(tags: string[]): string[] {
   return tags.filter((t) => {
     const norm = t.trim().toLowerCase();
-    return norm.length > 0 && !STATUS_TAG_FILTER.has(norm);
+    if (!norm || STATUS_TAG_FILTER.has(norm)) return false;
+    // Exclude plugin-managed learning value triage tags (e.g. val/S-必精读) from BM25 topic signals
+    if (/^(?:#?val\/|value\/)[sabc](?:$|[-_\s:])/i.test(norm)) return false;
+    return true;
   });
 }
 
@@ -638,6 +641,65 @@ export class DualChannelBM25Engine {
       insufficientContent,
       elapsedMs: Date.now() - start,
     };
+  }
+
+  /**
+   * Retrieve the Top-K most similar existing items across the entire library (regardless of collection)
+   * for high-precision novelty / duplicate / obsolescence auditing during value assessment.
+   */
+  findSimilarItems(
+    item: ItemDocument,
+    topK = 8,
+    excludeItemKey?: string,
+  ): Array<{
+    itemKey: string;
+    title: string;
+    year: string;
+    score: number;
+    collectionKeys: string[];
+  }> {
+    const N = this.itemKeyToIdx.size;
+    if (N === 0) return [];
+
+    const queryTerms = buildItemTermVector(item);
+    if (queryTerms.size === 0) return [];
+
+    const docScores = new Map<number, number>();
+    const k1 = 1.5;
+    const b = 0.75;
+
+    for (const [term, qWeight] of queryTerms) {
+      const postings = this.itemPostings.get(term);
+      if (!postings || postings.length === 0) continue;
+      if (postings.length > N * 0.6 && N > 50) continue;
+      const idf = computeIdf(N, postings.length);
+      if (idf <= 0) continue;
+
+      for (const [docIdx, tf] of postings) {
+        const meta = this.items[docIdx];
+        if (!meta || !meta.key || meta.key === excludeItemKey || meta.key === item.key) continue;
+        const denom = tf + k1 * (1 - b + b * (meta.docLength / this.avgItemDocLen));
+        const contrib = qWeight * idf * ((tf * (k1 + 1)) / denom);
+        docScores.set(docIdx, (docScores.get(docIdx) ?? 0) + contrib);
+      }
+    }
+
+    if (docScores.size === 0) return [];
+    const sorted = Array.from(docScores.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, topK);
+    const maxScore = sorted[0]?.[1] || 1;
+
+    return sorted.map(([docIdx, raw]) => {
+      const meta = this.items[docIdx]!;
+      return {
+        itemKey: meta.key,
+        title: meta.title,
+        year: meta.year,
+        score: Number((raw / maxScore).toFixed(3)),
+        collectionKeys: [...meta.collectionKeys],
+      };
+    });
   }
 
   serialize(): SerializedBM25Index {

@@ -8,6 +8,10 @@ import {
   initPromptManagerWindow,
   openPromptManagerDialog,
 } from "./ui/prompt-manager-dialog.ts";
+import {
+  initQuickTriageWindow,
+  openQuickTriageDialog,
+} from "./ui/quick-triage-dialog.ts";
 
 const PLUGIN_ID = "smart-collections@loveychen.github.io";
 
@@ -75,8 +79,16 @@ class ZoteroSmartCollectionsPlugin {
     initPromptManagerWindow(win);
   }
 
+  onQuickTriageLoad(win: Window): void {
+    initQuickTriageWindow(win);
+  }
+
   openPromptManager(): void {
     openPromptManagerDialog(this.service);
+  }
+
+  openQuickTriage(initialText?: string): void {
+    openQuickTriageDialog(this.service, { initialText });
   }
 
   shutdown(): void {

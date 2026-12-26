@@ -231,3 +231,25 @@ export function extractArxivId(text?: string): string | null {
   const m = text.match(/\b(\d{4}\.\d{4,5})(?:v\d+)?\b/);
   return m ? m[1]! : null;
 }
+
+export function extractArxivIdWithVersion(
+  text?: string,
+): { id: string; version: number | null } | null {
+  if (!text) return null;
+  const m = text.match(/\b(\d{4}\.\d{4,5})(?:v(\d+))?\b/i);
+  if (!m || !m[1]) return null;
+  return {
+    id: m[1],
+    version: m[2] ? Number(m[2]) : null,
+  };
+}
+
+export function extractAllArxivIds(text?: string): string[] {
+  if (!text) return [];
+  const matches = text.matchAll(/\b(\d{4}\.\d{4,5})(?:v\d+)?\b/gi);
+  const out = new Set<string>();
+  for (const m of matches) {
+    if (m[1]) out.add(m[1]);
+  }
+  return Array.from(out);
+}

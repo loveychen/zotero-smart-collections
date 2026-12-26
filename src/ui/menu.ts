@@ -1,6 +1,8 @@
+import { VALUE_TIER_V2_META } from "../core/value-v2.ts";
 import type { SmartCollectionsService } from "../service.ts";
 import { openBatchDialog } from "./batch-dialog.ts";
 import { openPromptManagerDialog } from "./prompt-manager-dialog.ts";
+import { openQuickTriageDialog } from "./quick-triage-dialog.ts";
 
 export class ContextMenuUI {
   private registeredMenuIDs: string[] = [];
@@ -35,6 +37,20 @@ export class ContextMenuUI {
               l10nID: "sc-menu-recommend-bm25",
               onCommand: (_ev: any, context: any) => {
                 void this.handleItemRecommend(context?.items ?? [], true);
+              },
+            },
+            {
+              menuType: "menuitem",
+              l10nID: "sc-menu-assess-value",
+              onCommand: (_ev: any, context: any) => {
+                void this.handleItemValueAssess(context?.items ?? []);
+              },
+            },
+            {
+              menuType: "menuitem",
+              l10nID: "sc-menu-quick-triage",
+              onCommand: () => {
+                openQuickTriageDialog(this.service);
               },
             },
             {
@@ -115,7 +131,62 @@ export class ContextMenuUI {
               menuType: "menuitem",
               l10nID: "sc-menu-organize-collection",
               onCommand: (_ev: any, context: any) => {
-                void this.handleCollectionOrganize(context);
+                void this.handleCollectionOrganize(context, false);
+              },
+            },
+            {
+              menuType: "menuitem",
+              l10nID: "sc-menu-assess-collection-value",
+              onShowing: (_ev: any, context: any) => Boolean(context?.collection?.id),
+              onCommand: (_ev: any, context: any) => {
+                void this.handleCollectionOrganize(context, true);
+              },
+            },
+            {
+              menuType: "menuitem",
+              l10nID: "sc-menu-quick-triage",
+              onCommand: () => {
+                openQuickTriageDialog(this.service);
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const toolsMenuID = Zotero.MenuManager.registerMenu({
+      menuID: "sc-tools-menu",
+      pluginID: this.pluginID,
+      target: "main/menubar/tools",
+      menus: [
+        {
+          menuType: "submenu",
+          l10nID: "sc-menu-root",
+          icon: "chrome://smart-collections/content/icons/icon-16.svg",
+          menus: [
+            {
+              menuType: "menuitem",
+              l10nID: "sc-menu-quick-triage",
+              onCommand: () => {
+                openQuickTriageDialog(this.service);
+              },
+            },
+            {
+              menuType: "menuitem",
+              l10nID: "sc-menu-open-governance",
+              onCommand: () => {
+                openPromptManagerDialog(this.service, {
+                  initialTab: "collections",
+                });
+              },
+            },
+            {
+              menuType: "menuitem",
+              l10nID: "sc-menu-open-value-rubric",
+              onCommand: () => {
+                openPromptManagerDialog(this.service, {
+                  initialTab: "value",
+                });
               },
             },
           ],
@@ -125,6 +196,7 @@ export class ContextMenuUI {
 
     if (itemMenuID) this.registeredMenuIDs.push(itemMenuID);
     if (collectionMenuID) this.registeredMenuIDs.push(collectionMenuID);
+    if (toolsMenuID) this.registeredMenuIDs.push(toolsMenuID);
   }
 
   unregister(): void {
@@ -219,7 +291,57 @@ export class ContextMenuUI {
     }
   }
 
-  private async handleCollectionOrganize(context: any): Promise<void> {
+  private async handleItemValueAssess(rawItems: any[]): Promise<void> {
+    const regularItems = rawItems.filter(
+      (it) => it && it.isRegularItem?.() && !it.deleted,
+    );
+    if (regularItems.length === 0) return;
+
+    if (regularItems.length === 1) {
+      const item = regularItems[0];
+      this.service.showToast(
+        "Smart Collections · 深度价值评估",
+        `正在结合全文与全库相似文献审计《${String(item.getField("title", false, true) ?? "").slice(0, 38)}》...`,
+      );
+      try {
+        const res = await this.service.evaluateItemValue(Number(item.id), {
+          waitForFulltext: true,
+          autoApplyTag: this.service.getConfig().autoApplyValueTag,
+        });
+        if (res) {
+          const { snapshot, decision } = res;
+          if (snapshot.result.state === "rated") {
+            const meta = VALUE_TIER_V2_META[snapshot.result.tier];
+            this.service.showToast(
+              `${meta.label} (${snapshot.result.score}/100)`,
+              snapshot.audit?.lesson?.text || decision.headline,
+            );
+          } else {
+            this.service.showToast(
+              "学习价值 · 待核（证据不足）",
+              decision.reasons[0] || decision.headline,
+            );
+          }
+        }
+      } catch (err) {
+        this.service.showToast(
+          "Smart Collections · 价值评估失败",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      return;
+    }
+
+    const itemIDs = regularItems.map((it) => Number(it.id));
+    openBatchDialog(this.service, {
+      title: `批量深度学习价值评估（已选 ${itemIDs.length} 篇 · 不改目录）`,
+      itemIDs,
+      defaultForceBM25: false,
+      defaultMode: "value-only",
+    });
+  }
+
+  private async handleCollectionOrganize(context: any, valueOnly = false): Promise<void> {
     const libID = Zotero.Libraries.userLibraryID;
     const cols = this.service.getCollectionsSnapshot();
     const col = context?.collection;
@@ -233,13 +355,16 @@ export class ContextMenuUI {
         collectionID: Number(col.id),
       });
       if (itemIDs.length === 0) {
-        this.service.showToast("Smart Collections", "当前目录没有可整理的常规文献。");
+        this.service.showToast("Smart Collections", "当前目录没有可处理的常规文献。");
         return;
       }
       openBatchDialog(this.service, {
-        title: `整理目录「${String(col.name ?? "")}」（${itemIDs.length} 篇）`,
+        title: valueOnly
+          ? `评估目录「${String(col.name ?? "")}」学习价值（${itemIDs.length} 篇 · 不改目录）`
+          : `整理目录「${String(col.name ?? "")}」（${itemIDs.length} 篇）`,
         itemIDs,
         defaultForceBM25: false,
+        defaultMode: valueOnly ? "value-only" : "confirm",
       });
       return;
     }
@@ -258,6 +383,7 @@ export class ContextMenuUI {
       title: `整理未归档 / 非叶容器文献（${itemIDs.length} 篇）`,
       itemIDs,
       defaultForceBM25: false,
+      defaultMode: "confirm",
     });
   }
 }

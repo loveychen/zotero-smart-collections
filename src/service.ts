@@ -5,9 +5,14 @@ import {
   extractJsonObject,
   requestLLMRecommendation,
   requestLLMTextCompletion,
+  requestStandaloneValueAuditV2,
   testLLMConnection,
   type PromptPayload,
 } from "./core/llm-client.ts";
+import {
+  runLongDocSegmentedAgentAudit,
+  shouldUseLongDocPipeline,
+} from "./core/long-doc-agent.ts";
 import {
   buildCollectionColdStartPrompt,
   buildFrameworkDraftPrompt,
@@ -17,23 +22,52 @@ import {
   isCollectionSpecDrifted,
   isCollectionSpecPopulated,
   normalizePromptProfile,
+  normalizeValueRubric,
   parseColdStartSpecJson,
+  parseValueTierFromTags,
   promptProfileToRuleSet,
 } from "./core/prompt-manager.ts";
+import {
+  extractAllArxivIds,
+  extractArxivIdWithVersion,
+  titleTokenSimilarity,
+} from "./core/tokenizer.ts";
+import {
+  computeEvidenceInputHash,
+  deriveReadingDecision,
+  EXTRACTOR_VERSION,
+  fnv1aHex,
+  PROMPT_VERSION,
+  RUBRIC_VERSION,
+  type ValueEvidence,
+  type ValueReadingDecision,
+  type ValueRelationEdge,
+  type ValueRelationSummary,
+  type ValueSnapshotV2,
+  type ValueSourceClass,
+  type ValueTarget,
+  type ValueViewModel,
+} from "./core/value-v2.ts";
 import type {
   CollectionSpec,
+  ItemDocument,
   LLMRecommendation,
   PluginConfig,
   PromptProfile,
   RecommendationResult,
   TaxonomyRuleSet,
   UndoRecord,
+  ValueTier,
 } from "./core/types.ts";
 import {
   mergePromptProfiles,
   type SyncEnvelope,
 } from "./core/sync-merge.ts";
 import { ZoteroCloudNoteSync } from "./zotero/cloud-sync.ts";
+import {
+  buildStructuredValueEvidence,
+  splitPlainTextIntoSections,
+} from "./zotero/extractor.ts";
 import { zoteroHttpRequester } from "./zotero/http.ts";
 import { isLibraryEnabled, loadConfig, saveConfig } from "./zotero/prefs.ts";
 import {
@@ -71,6 +105,9 @@ export class SmartCollectionsService {
   private promptProfile: PromptProfile = createDefaultPromptProfile();
   private rules: TaxonomyRuleSet | null = null;
   private recommendations: Record<string, RecommendationResult> = {};
+  private valueSnapshotsV2 = new Map<string, ValueSnapshotV2>();
+  private valueRelations = new Map<string, ValueRelationSummary>();
+  private valueRequestSeq = new Map<string, number>();
   private undoLog: UndoRecord[] = [];
   private listeners = new Set<ServiceChangeListener>();
 
@@ -260,6 +297,9 @@ export class SmartCollectionsService {
 
     this.recommendations = await this.storage.loadRecommendations();
     this.undoLog = await this.storage.loadUndoLog();
+    this.valueSnapshotsV2 = await this.storage.loadAllValueSnapshotsV2(
+      Zotero.Libraries.userLibraryID,
+    );
     this.collectionsSnapshot = this.repo.loadCollections(Zotero.Libraries.userLibraryID);
     await this.loadOrInitPromptProfile();
 
@@ -951,6 +991,10 @@ export class SmartCollectionsService {
 
     // 4) Execute Tier 1 Auto-File if approved
     if (result.tier === "auto-filed" && result.selected.length > 0) {
+      const autoValTier =
+        this.config.autoApplyValueTag && result.valueAssessment
+          ? result.valueAssessment.tier
+          : undefined;
       const undo = await this.repo.applyCollections({
         itemID: doc.id,
         targetCollectionKeys: result.selected.map((s) => s.key),
@@ -958,12 +1002,17 @@ export class SmartCollectionsService {
         mode: "append",
         removeNonLeafKeys: this.config.removeNonLeafOnAutoFile,
         addTag: this.config.autoFileTag || undefined,
+        valueTier: autoValTier,
+        valueTagPrefix: this.config.valueTagPrefix,
         source: "auto-filed",
       });
 
       if (undo) {
         result.applied = true;
         result.appliedAt = undo.timestamp;
+        if (autoValTier) {
+          result.appliedValueTier = autoValTier;
+        }
         this.undoLog.unshift(undo);
         await this.storage.saveUndoLog(this.undoLog);
 
@@ -977,7 +1026,7 @@ export class SmartCollectionsService {
         const names = result.selected.map((s) => s.name).join(" + ");
         this.showToast(
           "Smart Collections · 自动归档完成",
-          `《${doc.title.slice(0, 48)}》→ ${names}`,
+          `《${doc.title.slice(0, 44)}》→ ${names}`,
         );
       }
     }
@@ -988,12 +1037,914 @@ export class SmartCollectionsService {
     return result;
   }
 
+  getValueSnapshotV2(itemKey: string): ValueSnapshotV2 | null {
+    return this.valueSnapshotsV2.get(itemKey) ?? null;
+  }
+
+  /**
+   * Single Source of Truth ViewModel for UI consumers (Item Pane header, card, batch dialog).
+   * Eliminates collapsed-vs-expanded tier mismatch by keeping model assessment & manual tag distinct.
+   */
+  getValueViewModel(zoteroItem: any): ValueViewModel {
+    if (!zoteroItem) return { stale: false };
+    const itemKey = String(zoteroItem.key ?? "");
+    const snapshot = this.valueSnapshotsV2.get(itemKey);
+    const relation = this.valueRelations.get(itemKey);
+    const rec = this.recommendations[itemKey];
+    const hint = rec?.valueHint;
+
+    const tags: string[] = (zoteroItem.getTags?.() ?? [])
+      .map((t: any) => String(t?.tag ?? ""))
+      .filter(Boolean);
+    const manualTier = parseValueTierFromTags(tags, this.config.valueTagPrefix);
+
+    const stale = Boolean(
+      snapshot &&
+        (snapshot.extractorVersion !== EXTRACTOR_VERSION ||
+          snapshot.rubricVersion !== RUBRIC_VERSION ||
+          snapshot.promptVersion !== PROMPT_VERSION),
+    );
+
+    const decision =
+      snapshot || relation || hint
+        ? deriveReadingDecision({ snapshot, relation, hint })
+        : undefined;
+
+    return {
+      snapshot,
+      relation,
+      decision,
+      hint,
+      manualTier,
+      stale,
+    };
+  }
+
+  /**
+   * Independent Library Relation Resolver (NEVER influences intrinsic value score!).
+   * Separates deterministic identity checks (own DOI / own arXiv ID + version) from BM25 candidate clues.
+   */
+  resolveLibraryRelations(
+    doc: ItemDocument,
+    source?: ValueSourceClass | null,
+  ): ValueRelationSummary {
+    const libID = doc.libraryID || Zotero.Libraries.userLibraryID;
+    const now = new Date().toISOString();
+    const indexVersion = this.engine.stats.builtAt || "live";
+
+    if (!this.indexReady) {
+      return {
+        scope: `library:${libID}`,
+        scannedAt: now,
+        indexVersion,
+        search: "not_run",
+        uniqueInScope: null,
+        edges: [],
+      };
+    }
+
+    const ownDoi = doc.doi?.trim().toLowerCase() || null;
+    const ownArxiv =
+      extractArxivIdWithVersion(doc.url) ??
+      extractArxivIdWithVersion(doc.doi) ??
+      extractArxivIdWithVersion(doc.title);
+
+    const citedArxivInTarget = new Set(
+      extractAllArxivIds(`${doc.abstractNote}\n${doc.fulltextExcerpt}`),
+    );
+
+    const isLikelyChineseRetellingTitle = (t: string): boolean =>
+      /(?:解读|精读|详解|导读|翻译|综述|速览|笔记|太强了|重磅|来了|刷屏|深度解析)/.test(t);
+    const isLikelyPrimaryUrl = (u: string): boolean =>
+      /(?:arxiv\.org|openreview\.net|aclanthology\.org|proceedings\.|github\.com|huggingface\.co\/papers)/i.test(
+        u,
+      );
+
+    const similar = this.engine.findSimilarItems(doc, 8, doc.key);
+    const edges: ValueRelationEdge[] = [];
+
+    for (const cand of similar) {
+      let candUrl = "";
+      let candDoi = "";
+      let candAbs = "";
+      try {
+        const zItem = Zotero.Items.getByLibraryAndKey(libID, cand.itemKey);
+        if (zItem) {
+          candUrl = String(zItem.getField?.("url", false, true) ?? "").trim();
+          candDoi = String(zItem.getField?.("DOI", false, true) ?? "").trim().toLowerCase();
+          candAbs = String(zItem.getField?.("abstractNote", false, true) ?? "").trim();
+        }
+      } catch {
+        // ignore
+      }
+
+      const candOwnArxiv =
+        extractArxivIdWithVersion(candUrl) ??
+        extractArxivIdWithVersion(candDoi) ??
+        extractArxivIdWithVersion(cand.title);
+      const candCitedArxiv = new Set(extractAllArxivIds(`${candUrl}\n${candAbs}\n${cand.title}`));
+      const titleSim = titleTokenSimilarity(doc.title, cand.title);
+
+      const ref = {
+        libraryID: libID,
+        itemKey: cand.itemKey,
+        title: cand.title,
+        year: cand.year,
+      };
+
+      // 1) Deterministic DOI or own arXiv ID match
+      if (ownDoi && candDoi && ownDoi === candDoi) {
+        edges.push({
+          to: ref,
+          claim: "同一 DOI 文献记录",
+          reason: `自有 DOI 相同（${ownDoi}）`,
+          locators: ["DOI", "DOI"],
+          kind: "same_work",
+          check: "id_verified",
+        });
+        continue;
+      }
+
+      if (ownArxiv && candOwnArxiv && ownArxiv.id === candOwnArxiv.id) {
+        const newerCand =
+          candOwnArxiv.version !== null &&
+          (ownArxiv.version === null || candOwnArxiv.version > ownArxiv.version);
+        edges.push({
+          to: ref,
+          claim: newerCand ? "同篇论文更新版本" : "同一 arXiv 作品记录",
+          reason: newerCand
+            ? `同 arXiv:${ownArxiv.id}，对方版本 v${candOwnArxiv.version} 更新`
+            : `同 arXiv:${ownArxiv.id}`,
+          locators: ["arXiv ID", "arXiv ID"],
+          kind: newerCand ? "superseded_by" : "same_work",
+          check: "id_verified",
+        });
+        continue;
+      }
+
+      // 2) Primary vs Derivative Retelling direction (Primary ALWAYS dominates retelling!)
+      const targetIsPrimary =
+        source?.origin === "primary" ||
+        Boolean(ownArxiv) ||
+        Boolean(ownDoi) ||
+        isLikelyPrimaryUrl(doc.url ?? "");
+      const targetIsRetelling =
+        source?.genre === "retelling" ||
+        (source?.origin === "secondary" && isLikelyChineseRetellingTitle(doc.title));
+
+      if (targetIsPrimary && ownArxiv && candCitedArxiv.has(ownArxiv.id) && !candOwnArxiv) {
+        edges.push({
+          to: ref,
+          claim: "对方引用/解读本篇原始论文",
+          reason: `对方摘要或链接指向本篇 arXiv:${ownArxiv.id}`,
+          locators: ["arXiv ID", "Abstract/URL"],
+          kind: "primary_over_derivative",
+          check: "id_verified",
+        });
+        continue;
+      }
+
+      if (targetIsRetelling && candOwnArxiv && citedArxivInTarget.has(candOwnArxiv.id)) {
+        edges.push({
+          to: ref,
+          claim: "对方为本篇转述对应的原始论文",
+          reason: `本篇内容指向库内原论文 arXiv:${candOwnArxiv.id}`,
+          locators: ["Content", "arXiv ID"],
+          kind: "redundant_retelling",
+          check: "id_verified",
+        });
+        continue;
+      }
+
+      if (
+        targetIsPrimary &&
+        !isLikelyPrimaryUrl(candUrl) &&
+        isLikelyChineseRetellingTitle(cand.title) &&
+        cand.score >= 0.72
+      ) {
+        edges.push({
+          to: ref,
+          claim: "疑似同源中文解读（待核实）",
+          reason: `标题具中文解读特征且主题高度接近（BM25 相对分 ${cand.score.toFixed(2)}）`,
+          locators: ["Title", "Title"],
+          kind: "primary_over_derivative",
+          check: "candidate",
+        });
+        continue;
+      }
+
+      if (
+        targetIsRetelling &&
+        (Boolean(candOwnArxiv) || isLikelyPrimaryUrl(candUrl)) &&
+        cand.score >= 0.72
+      ) {
+        edges.push({
+          to: ref,
+          claim: "疑似对应原始论文（待核实）",
+          reason: `库内存在高度相关的一手源链接（BM25 相对分 ${cand.score.toFixed(2)}）`,
+          locators: ["Title", "URL"],
+          kind: "redundant_retelling",
+          check: "candidate",
+        });
+        continue;
+      }
+
+      // 3) High-similarity unresolved candidates (honestly labeled as candidate clues, never claimed as duplicates)
+      if (edges.length < 5 && (titleSim >= 0.55 || cand.score >= 0.65)) {
+        edges.push({
+          to: ref,
+          claim: "相关主题文献（候选线索）",
+          reason: `BM25 相对匹配 ${cand.score.toFixed(2)}，需人工核实是互补还是重叠`,
+          locators: ["BM25", "BM25"],
+          kind: "unresolved",
+          check: "candidate",
+        });
+      }
+    }
+
+    const hasId = Boolean(ownDoi || ownArxiv);
+    const hasVerifiedSame = edges.some(
+      (e) =>
+        e.check === "id_verified" &&
+        (e.kind === "same_work" || e.kind === "superseded_by"),
+    );
+
+    const summary: ValueRelationSummary = {
+      scope: `library:${libID}`,
+      scannedAt: now,
+      indexVersion,
+      search: hasId ? "complete_id" : "candidates",
+      uniqueInScope: hasId ? !hasVerifiedSame : null,
+      edges: edges.slice(0, 6),
+    };
+
+    if (doc.key && doc.key !== "__FREE_TEXT__") {
+      this.valueRelations.set(doc.key, summary);
+    }
+    return summary;
+  }
+
+  /**
+   * Learning Value System v2: Strictly Isolated Standalone Deep Value Audit.
+   * - Extracts clean, section-sampled ValueEvidence (CSS/mojibake filtered, Appendix preserved).
+   * - Sends ONLY target.segments to LLM (zero neighbors, zero old tags, zero collections, zero user notes).
+   * - Deterministic verifier checks verbatim quotes & computes final score/tier (or honest `pending`).
+   * - Resolves Library Relations independently so derivative retellings NEVER penalize primary sources.
+   * - Persists to dedicated `value-v2/<libraryID>/<itemKey>.json` (never overwritten by re-filing).
+   * - Protects existing manual tags: `pending` NEVER clears user tags.
+   */
+  async evaluateItemValue(
+    itemID: number,
+    options: {
+      waitForFulltext?: boolean;
+      autoApplyTag?: boolean;
+      useLongDocAgent?: boolean;
+      maxChunks?: number;
+      maxAgentSteps?: number;
+      onProgress?: (stageMessage: string) => void;
+    } = {},
+  ): Promise<{
+    snapshot: ValueSnapshotV2;
+    relation: ValueRelationSummary;
+    decision: ValueReadingDecision;
+    result: RecommendationResult;
+  } | null> {
+    await this.ensureIndexReady();
+    const cols = this.getCollectionsSnapshot();
+    options.onProgress?.("正在提取干净正文与章节结构...");
+    const doc = await this.repo.getItemDocumentById(itemID, cols.idToKey, {
+      includeFulltext: true,
+      includeNotes: false, // STRICT ISOLATION: never attribute researcher's own notes to source material!
+      triggerIndexingIfMissing: Boolean(options.waitForFulltext),
+      fulltextMaxChars: Math.max(this.config.fulltextMaxChars, 8400),
+    });
+    if (!doc) return null;
+
+    const seq = (this.valueRequestSeq.get(doc.key) ?? 0) + 1;
+    this.valueRequestSeq.set(doc.key, seq);
+
+    let evidence: ValueEvidence =
+      doc.evidence ??
+      buildStructuredValueEvidence({
+        title: doc.title,
+        itemType: doc.itemType,
+        creators: doc.creators,
+        publicationTitle: doc.publicationTitle,
+        date: doc.date,
+        url: doc.url,
+        doi: doc.doi,
+        abstractNote: doc.abstractNote,
+        bodySections: splitPlainTextIntoSections(doc.fulltextExcerpt),
+        issues: [],
+      });
+
+    const rubric = normalizeValueRubric(this.promptProfile.valueRubric);
+    const customGuidance = {
+      highSignals: rubric.highValueSignals,
+      lowSignals: rubric.lowValueSignals,
+    };
+
+    const useLongDoc =
+      (options.useLongDocAgent ?? true) &&
+      shouldUseLongDocPipeline(doc.fullSections);
+
+    let audit;
+    let gradeResult;
+    let model: string;
+    let trace: string[] | undefined;
+
+    if (useLongDoc && doc.fullSections) {
+      const longRes = await runLongDocSegmentedAgentAudit({
+        requester: zoteroHttpRequester,
+        config: this.config,
+        title: doc.title || "(untitled)",
+        itemType: doc.itemType,
+        baseEvidence: evidence,
+        fullSections: doc.fullSections,
+        customGuidance,
+        maxChunks: options.maxChunks ?? 4,
+        maxAgentSteps: options.maxAgentSteps ?? 2,
+        onProgress: options.onProgress,
+      });
+      audit = longRes.audit;
+      gradeResult = longRes.result;
+      model = longRes.model;
+      evidence = longRes.assembledEvidence;
+      trace = longRes.trace;
+    } else {
+      options.onProgress?.("正在执行五维原子深度审计...");
+      const target: ValueTarget = {
+        title: doc.title || "(untitled)",
+        itemType: doc.itemType,
+        evidence,
+      };
+      const singleRes = await requestStandaloneValueAuditV2({
+        requester: zoteroHttpRequester,
+        config: this.config,
+        target,
+        customGuidance,
+      });
+      audit = singleRes.audit;
+      gradeResult = singleRes.result;
+      model = singleRes.model;
+    }
+
+    const finalTarget: ValueTarget = {
+      title: doc.title || "(untitled)",
+      itemType: doc.itemType,
+      evidence,
+    };
+
+    // Guard against stale async completion overwriting a newer audit request
+    if (this.valueRequestSeq.get(doc.key) !== seq) {
+      const latestSnap = this.valueSnapshotsV2.get(doc.key);
+      if (latestSnap) {
+        const rel = this.resolveLibraryRelations(doc, latestSnap.audit?.source);
+        return {
+          snapshot: latestSnap,
+          relation: rel,
+          decision: deriveReadingDecision({ snapshot: latestSnap, relation: rel }),
+          result: this.recommendations[doc.key] ??
+            evaluateRecommendation({
+              item: doc,
+              bm25: this.engine.query(doc, { topK: this.config.topKCandidates, excludeItemKey: doc.key }),
+              llm: null,
+              collectionsByKey: cols.byKey,
+              config: this.config,
+              allowAutoFile: false,
+            }),
+        };
+      }
+    }
+
+    const snapshot: ValueSnapshotV2 = {
+      v: 2,
+      ref: {
+        libraryID: doc.libraryID || Zotero.Libraries.userLibraryID,
+        itemKey: doc.key,
+        title: doc.title,
+        year: doc.date.match(/\b(19|20)\d{2}\b/)?.[0],
+      },
+      inputHash: computeEvidenceInputHash(finalTarget),
+      extractorVersion: EXTRACTOR_VERSION,
+      rubricVersion: RUBRIC_VERSION,
+      promptVersion: PROMPT_VERSION,
+      model,
+      evaluatedAt: new Date().toISOString(),
+      evidence: {
+        coverage: evidence.coverage,
+        issues: evidence.issues,
+        sources: evidence.segments.map((s) => ({
+          id: s.id,
+          kind: s.kind,
+          locator: s.locator,
+          digest: fnv1aHex(s.text),
+        })),
+      },
+      audit,
+      result: gradeResult,
+      ...(trace && trace.length > 0 ? { trace } : {}),
+    };
+
+    this.valueSnapshotsV2.set(doc.key, snapshot);
+    await this.storage.saveValueSnapshotV2(snapshot);
+
+    // Resolve Library Relations independently (NEVER feeds back into intrinsic score)
+    const relation = this.resolveLibraryRelations(doc, audit?.source);
+    const decision = deriveReadingDecision({ snapshot, relation });
+
+    // Protect existing manual tags: ONLY auto-tag when state === "rated" and no conflicting manual tag exists
+    const existingManualTier = parseValueTierFromTags(doc.tags, this.config.valueTagPrefix);
+    const autoTier =
+      options.autoApplyTag &&
+      gradeResult.state === "rated" &&
+      !existingManualTier
+        ? gradeResult.tier
+        : undefined;
+
+    if (autoTier) {
+      const undo = await this.repo.applyValueTag({
+        itemID: doc.id,
+        tier: autoTier,
+        valueTagPrefix: this.config.valueTagPrefix,
+      });
+      if (undo) {
+        this.watcher.markManuallyTouched(doc.id);
+        this.undoLog.unshift(undo);
+        await this.storage.saveUndoLog(this.undoLog);
+      }
+    }
+
+    // Build non-destructive view recommendation object for batch dialog compatibility
+    const existingRec = this.recommendations[doc.key];
+    const compatRec: RecommendationResult = existingRec ??
+      evaluateRecommendation({
+        item: doc,
+        bm25: this.engine.query(doc, { topK: this.config.topKCandidates, excludeItemKey: doc.key }),
+        llm: null,
+        collectionsByKey: cols.byKey,
+        config: this.config,
+        allowAutoFile: false,
+      });
+
+    this.notifyListeners(doc.key);
+    return {
+      snapshot,
+      relation,
+      decision,
+      result: compatRec,
+    };
+  }
+
+  /**
+   * Concurrent batch standalone Learning Value Audit v2 for existing items (never touches collections).
+   */
+  async runBatchValueAssess(
+    itemIDs: number[],
+    options: {
+      concurrency?: number;
+      control: BatchRunControl;
+      onItemStart?: (itemID: number) => void;
+      onItemError?: (itemID: number, message: string) => void;
+      onProgress?: (
+        progress: BatchProgress,
+        latest: RecommendationResult | null,
+        snapshot?: ValueSnapshotV2 | null,
+      ) => void;
+    },
+  ): Promise<ValueSnapshotV2[]> {
+    await this.ensureIndexReady();
+    const snapshots: ValueSnapshotV2[] = [];
+    const progress: BatchProgress = {
+      done: 0,
+      total: itemIDs.length,
+      currentTitle: "",
+      autoFiled: 0,
+      needsReview: 0,
+      offline: 0,
+      failed: 0,
+    };
+
+    const concurrency = Math.max(
+      1,
+      Math.min(options.concurrency ?? this.config.batchConcurrency, 10),
+    );
+    let cursor = 0;
+
+    const worker = async (): Promise<void> => {
+      while (!options.control.cancelled) {
+        const myIndex = cursor++;
+        if (myIndex >= itemIDs.length) return;
+        const itemID = itemIDs[myIndex]!;
+
+        options.onItemStart?.(itemID);
+        let res: RecommendationResult | null = null;
+        let snap: ValueSnapshotV2 | null = null;
+        try {
+          const assessed = await this.evaluateItemValue(itemID, {
+            waitForFulltext: false,
+            autoApplyTag: false,
+            useLongDocAgent: true,
+            maxChunks: 3,
+            maxAgentSteps: 1,
+          });
+          if (assessed) {
+            res = assessed.result;
+            snap = assessed.snapshot;
+            snapshots.push(snap);
+            progress.needsReview++;
+            progress.currentTitle = res.itemTitle;
+          }
+        } catch (err) {
+          progress.failed++;
+          options.onItemError?.(
+            itemID,
+            err instanceof Error ? err.message : String(err),
+          );
+        } finally {
+          progress.done++;
+          options.onProgress?.({ ...progress }, res, snap);
+        }
+      }
+    };
+
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < Math.min(concurrency, itemIDs.length); i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+    return snapshots;
+  }
+
+  /**
+   * Apply or clear the mutually exclusive learning-value tag (e.g. val/S-必精读) on a single item.
+   */
+  async applyItemValueTag(
+    itemID: number,
+    itemKey: string,
+    tier: ValueTier | null,
+  ): Promise<UndoRecord | null> {
+    const undo = await this.repo.applyValueTag({
+      itemID,
+      tier,
+      valueTagPrefix: this.config.valueTagPrefix,
+    });
+    if (undo) {
+      this.watcher.markManuallyTouched(itemID);
+      this.undoLog.unshift(undo);
+      await this.storage.saveUndoLog(this.undoLog);
+    }
+    const rec = this.recommendations[itemKey];
+    if (rec) {
+      rec.appliedValueTier = tier;
+      await this.storage.saveRecommendations(this.recommendations);
+    }
+    this.notifyListeners(itemKey);
+    return undo;
+  }
+
+  /**
+   * Build an in-memory virtual ItemDocument from arbitrary pasted text / description / notes
+   * so the exact same dual-channel BM25 + LLM pipeline can classify & assess it without creating an item first.
+   */
+  buildVirtualFreeTextDocument(input: {
+    title?: string;
+    content: string;
+    url?: string;
+  }): ItemDocument {
+    const rawContent = input.content.trim();
+    const lines = rawContent
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const derivedTitle =
+      input.title?.trim() ||
+      (lines.length > 1 && lines[0]!.length <= 140 ? lines[0]! : rawContent.slice(0, 100));
+    const urlMatch = !input.url
+      ? rawContent.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/i)?.[0]
+      : input.url.trim();
+
+    return {
+      id: 0,
+      key: "__FREE_TEXT__",
+      libraryID: Zotero.Libraries.userLibraryID,
+      itemType: urlMatch ? "webpage" : "document",
+      title: derivedTitle,
+      abstractNote: rawContent.slice(0, 2400),
+      tags: [],
+      creators: [],
+      publicationTitle: "",
+      date: "",
+      url: urlMatch || undefined,
+      notesExcerpt: "",
+      fulltextExcerpt: rawContent.length > 2400 ? rawContent.slice(0, 5000) : "",
+      collectionKeys: [],
+      dateModified: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Instant (~15ms) offline BM25 routing & closest-paper lookup for arbitrary free-text description.
+   */
+  async queryFreeTextBM25(input: {
+    title?: string;
+    content: string;
+    url?: string;
+  }): Promise<RecommendationResult> {
+    await this.ensureIndexReady();
+    const cols = this.getCollectionsSnapshot();
+    const doc = this.buildVirtualFreeTextDocument(input);
+    const bm25 = this.engine.query(doc, {
+      topK: this.config.topKCandidates,
+    });
+    return evaluateRecommendation({
+      item: doc,
+      bm25,
+      llm: null,
+      collectionsByKey: cols.byKey,
+      config: this.config,
+      allowAutoFile: false,
+    });
+  }
+
+  /**
+   * Precision BM25 + LLM routing & isolated Learning Value v2 Audit for arbitrary free-text description.
+   */
+  async queryFreeTextLLM(input: {
+    title?: string;
+    content: string;
+    url?: string;
+  }): Promise<{
+    recommendation: RecommendationResult;
+    valueSnapshot: ValueSnapshotV2 | null;
+    relation: ValueRelationSummary;
+    decision: ValueReadingDecision;
+    valueError?: string;
+  }> {
+    await this.ensureIndexReady();
+    const cols = this.getCollectionsSnapshot();
+    const doc = this.buildVirtualFreeTextDocument(input);
+    const rawContent = input.content.trim();
+    const bodySections =
+      rawContent.length >= 220 ? splitPlainTextIntoSections(rawContent) : [];
+    const evidence = buildStructuredValueEvidence({
+      title: doc.title,
+      itemType: doc.itemType,
+      creators: [],
+      publicationTitle: "",
+      date: "",
+      url: doc.url,
+      abstractNote: rawContent.length < 220 ? rawContent : "",
+      bodySections,
+      issues: [],
+      bodyBudgetChars: 8400,
+    });
+    doc.evidence = evidence;
+
+    const bm25 = this.engine.query(doc, {
+      topK: this.config.topKCandidates,
+    });
+
+    const llmConfigured =
+      Boolean(this.config.llmBaseUrl.trim()) &&
+      Boolean(this.config.llmModel.trim()) &&
+      (this.config.llmPreset === "ollama" || Boolean(this.config.llmApiKey.trim()));
+
+    let llmRec: LLMRecommendation | null = null;
+    let llmError: string | undefined;
+    let valueSnapshot: ValueSnapshotV2 | null = null;
+    let valueError: string | undefined;
+
+    if (!llmConfigured) {
+      llmError = "未配置 LLM API Key / Endpoint，当前仅返回本地 BM25 召回结果";
+    } else {
+      const targetCollections = this.engine.getTargetCollections();
+      const validKeys = new Set(targetCollections.map((c) => c.key));
+      const prompt = buildLLMPrompt({
+        item: doc,
+        candidates: bm25.candidates,
+        allTargetCollections: targetCollections,
+        rules: this.rules,
+        promptProfile: this.promptProfile,
+        config: { ...this.config, enableValueAssessment: false },
+      });
+
+      const target: ValueTarget = {
+        title: doc.title || "(untitled)",
+        itemType: doc.itemType,
+        evidence,
+      };
+      const rubric = normalizeValueRubric(this.promptProfile.valueRubric);
+
+      // Run collection routing and strictly isolated v2 value audit in parallel!
+      const [clsOutcome, valOutcome] = await Promise.allSettled([
+        bm25.candidates.length > 0
+          ? requestLLMRecommendation({
+              requester: zoteroHttpRequester,
+              config: this.config,
+              prompt,
+              validKeys,
+            })
+          : Promise.resolve(null),
+        this.config.enableValueAssessment
+          ? requestStandaloneValueAuditV2({
+              requester: zoteroHttpRequester,
+              config: this.config,
+              target,
+              customGuidance: {
+                highSignals: rubric.highValueSignals,
+                lowSignals: rubric.lowValueSignals,
+              },
+            })
+          : Promise.resolve(null),
+      ]);
+
+      if (clsOutcome.status === "fulfilled") {
+        llmRec = clsOutcome.value;
+      } else {
+        llmError =
+          clsOutcome.reason instanceof Error
+            ? clsOutcome.reason.message
+            : String(clsOutcome.reason);
+      }
+
+      if (valOutcome.status === "fulfilled" && valOutcome.value) {
+        valueSnapshot = {
+          v: 2,
+          ref: {
+            libraryID: Zotero.Libraries.userLibraryID,
+            itemKey: "__FREE_TEXT__",
+            title: doc.title,
+          },
+          inputHash: computeEvidenceInputHash(target),
+          extractorVersion: EXTRACTOR_VERSION,
+          rubricVersion: RUBRIC_VERSION,
+          promptVersion: PROMPT_VERSION,
+          model: valOutcome.value.model,
+          evaluatedAt: new Date().toISOString(),
+          evidence: {
+            coverage: evidence.coverage,
+            issues: evidence.issues,
+            sources: evidence.segments.map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              locator: s.locator,
+              digest: fnv1aHex(s.text),
+            })),
+          },
+          audit: valOutcome.value.audit,
+          result: valOutcome.value.result,
+        };
+      } else if (valOutcome.status === "rejected") {
+        valueError =
+          valOutcome.reason instanceof Error
+            ? valOutcome.reason.message
+            : String(valOutcome.reason);
+      }
+    }
+
+    const recommendation = evaluateRecommendation({
+      item: doc,
+      bm25,
+      llm: llmRec,
+      collectionsByKey: cols.byKey,
+      config: this.config,
+      allowAutoFile: false,
+      errorMessage: llmError,
+    });
+    const relation = this.resolveLibraryRelations(doc, valueSnapshot?.audit?.source);
+    const decision = deriveReadingDecision({
+      snapshot: valueSnapshot,
+      relation,
+      hint: recommendation.valueHint,
+    });
+
+    return {
+      recommendation,
+      valueSnapshot,
+      relation,
+      decision,
+      valueError,
+    };
+  }
+
+  async saveValueSnapshotForCreatedItem(
+    itemKey: string,
+    itemTitle: string,
+    snapshot: ValueSnapshotV2,
+  ): Promise<void> {
+    const bound: ValueSnapshotV2 = {
+      ...snapshot,
+      ref: {
+        ...snapshot.ref,
+        itemKey,
+        title: itemTitle,
+      },
+    };
+    this.valueSnapshotsV2.set(itemKey, bound);
+    await this.storage.saveValueSnapshotV2(bound);
+    this.notifyListeners(itemKey);
+  }
+
+  /**
+   * Save a free-text triage entry as a new Zotero item filed into selected collections (and optional value tag).
+   */
+  async createItemFromFreeText(params: {
+    title: string;
+    content: string;
+    url?: string;
+    collectionKeys: string[];
+    valueTier?: ValueTier | null;
+    recommendation?: RecommendationResult | null;
+  }): Promise<{ itemID: number; itemKey: string; title: string }> {
+    const libID = Zotero.Libraries.userLibraryID;
+    const cols = this.getCollectionsSnapshot();
+    const created = await this.repo.createItemFromFreeText({
+      libraryID: libID,
+      title: params.title,
+      content: params.content,
+      url: params.url,
+      collectionKeys: params.collectionKeys,
+      collections: cols,
+      valueTier: params.valueTier,
+      valueTagPrefix: this.config.valueTagPrefix,
+    });
+
+    if (params.recommendation) {
+      this.recommendations[created.itemKey] = {
+        ...params.recommendation,
+        itemID: created.itemID,
+        itemKey: created.itemKey,
+        itemTitle: created.title,
+        applied: params.collectionKeys.length > 0,
+        appliedAt: new Date().toISOString(),
+        appliedValueTier: params.valueTier ?? null,
+      };
+      await this.storage.saveRecommendations(this.recommendations);
+    }
+
+    const updatedDoc = await this.repo.getItemDocumentById(
+      created.itemID,
+      cols.idToKey,
+      { includeFulltext: false, includeNotes: false },
+    );
+    if (updatedDoc) {
+      this.engine.upsertItem(updatedDoc);
+      this.scheduleIndexPersist();
+    }
+
+    this.notifyListeners(created.itemKey);
+    return created;
+  }
+
+  /**
+   * Focus and select a collection in the main Zotero window.
+   */
+  navigateToCollection(collectionKey: string): boolean {
+    try {
+      const cols = this.getCollectionsSnapshot();
+      const cid = cols.keyToId.get(collectionKey);
+      if (cid === undefined) return false;
+      const win = Zotero.getMainWindow?.();
+      const pane = win?.ZoteroPane;
+      if (!pane) return false;
+      const rowKey = `C${cid}`;
+      if (typeof pane.collectionsView?.selectKey === "function") {
+        pane.collectionsView.selectKey(rowKey);
+        win?.focus?.();
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  /**
+   * Focus and select an item by key in the main Zotero window.
+   */
+  navigateToItem(itemKey: string): boolean {
+    try {
+      const libID = Zotero.Libraries.userLibraryID;
+      const target = Zotero.Items.getByLibraryAndKey(libID, itemKey);
+      if (!target) return false;
+      const win = Zotero.getMainWindow?.();
+      win?.ZoteroPane?.selectItem?.(target.id);
+      win?.focus?.();
+      return true;
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
   async applyUserSelection(params: {
     itemID: number;
     itemKey: string;
     selectedKeys: string[];
     mode: "append" | "replace";
     source: "manual-apply" | "batch-apply";
+    valueTier?: ValueTier | null;
     addSuggestedTags?: string[];
   }): Promise<UndoRecord | null> {
     const cols = this.getCollectionsSnapshot();
@@ -1003,6 +1954,8 @@ export class SmartCollectionsService {
       collections: cols,
       mode: params.mode,
       removeNonLeafKeys: this.config.removeNonLeafOnAutoFile,
+      valueTier: params.valueTier,
+      valueTagPrefix: this.config.valueTagPrefix,
       source: params.source,
     });
 
@@ -1015,6 +1968,9 @@ export class SmartCollectionsService {
       if (rec) {
         rec.applied = true;
         rec.appliedAt = undo.timestamp;
+        if (params.valueTier !== undefined) {
+          rec.appliedValueTier = params.valueTier;
+        }
         await this.storage.saveRecommendations(this.recommendations);
       }
 
@@ -1046,9 +2002,11 @@ export class SmartCollectionsService {
       itemKey: string;
       itemTitle: string;
       selectedKeys: string[];
+      valueTier?: ValueTier | null;
     }>,
     options: {
       mode: "append" | "replace";
+      applyValueTags?: boolean;
       chunkSize?: number;
       onItemState?: (
         itemKey: string,
@@ -1101,12 +2059,16 @@ export class SmartCollectionsService {
       const runChunkItems = async (insideTx: boolean): Promise<void> => {
         for (const entry of chunk) {
           try {
+            const valTier =
+              options.applyValueTags && entry.valueTier ? entry.valueTier : undefined;
             const undo = await this.repo.applyCollections({
               itemID: entry.itemID,
               targetCollectionKeys: entry.selectedKeys,
               collections: cols,
               mode: options.mode,
               removeNonLeafKeys: this.config.removeNonLeafOnAutoFile,
+              valueTier: valTier,
+              valueTagPrefix: this.config.valueTagPrefix,
               source: "batch-apply",
               insideTransaction: insideTx,
             });
@@ -1146,6 +2108,9 @@ export class SmartCollectionsService {
           if (rec) {
             rec.applied = true;
             rec.appliedAt = undo.timestamp;
+            if (options.applyValueTags && entry.valueTier) {
+              rec.appliedValueTier = entry.valueTier;
+            }
           }
 
           const updatedDoc = await this.repo.getItemDocumentById(
@@ -1156,14 +2121,20 @@ export class SmartCollectionsService {
           if (updatedDoc) {
             this.engine.upsertItem(updatedDoc, { skipProfileRebuild: true });
           }
+          const deltaParts: string[] = [];
+          if (undo.addedCollectionKeys.length > 0) {
+            deltaParts.push(`+${undo.addedCollectionKeys.length}`);
+          }
+          if (undo.removedCollectionKeys.length > 0) {
+            deltaParts.push(`-${undo.removedCollectionKeys.length}`);
+          }
+          if (options.applyValueTags && entry.valueTier) {
+            deltaParts.push(`标${entry.valueTier}级`);
+          }
           options.onItemState?.(
             entry.itemKey,
             "applied",
-            `+${undo.addedCollectionKeys.length}${
-              undo.removedCollectionKeys.length > 0
-                ? ` / -${undo.removedCollectionKeys.length}`
-                : ""
-            }`,
+            deltaParts.join(" / ") || "已更新",
           );
         } else {
           skipped++;

@@ -1,3 +1,5 @@
+import type { ValueEvidence, ValueHint } from "./value-v2.ts";
+
 export type OperationMode = "hybrid-auto" | "confirm-only" | "disabled";
 
 export type RecommendationTier = "auto-filed" | "needs-review" | "bm25-offline";
@@ -33,6 +35,10 @@ export interface ItemDocument {
   fulltextExcerpt: string;
   collectionKeys: string[];
   dateModified: string;
+  /** Structured, sanitized evidence segments for Learning Value System v2 */
+  evidence?: ValueEvidence;
+  /** Full sanitized non-reference sections for long-document segmented evaluation & bounded agent reading */
+  fullSections?: Array<{ index: number; locator: string; text: string }>;
 }
 
 export interface DisambiguationRule {
@@ -86,6 +92,51 @@ export interface CollectionPromptMeta {
 
 export type DescriptionInjectionMode = "candidates-only" | "all-targets";
 
+export type ValueTier = "S" | "A" | "B" | "C";
+
+export interface ValueAssessment {
+  /** Actionable reading priority tier: S=must-read, A=skim, B=archive, C=skip */
+  tier: ValueTier;
+  /** Calibrated 0-100 score (S: 85-100, A: 68-84, B: 45-67, C: 0-44) */
+  score?: number;
+  /** Concise one-sentence read / skip verdict */
+  verdict: string;
+  /** Concrete transferable insight / takeaway if worth reading */
+  coreTakeaway?: string;
+  /** Skeptical critique / limitation / why it may NOT deserve deep time */
+  keyLimitation?: string;
+  /** Actionable reading plan (e.g. "10分钟速览第3节架构与Table 2消融" / "直接跳过") */
+  readingPlan?: string;
+  /** Novelty / information gain compared against closest existing items in the user's library */
+  noveltyNote: string;
+  /** Sub-dimension scores (1-5): novelty/delta, evidence rigor, reusable leverage */
+  dimensions?: {
+    novelty: number;
+    rigor: number;
+    reusability: number;
+  };
+  /** True when only sparse metadata/title was available so tier was conservatively capped */
+  evidenceLimited?: boolean;
+  /** Existing library item keys referenced for novelty comparison */
+  comparedItemKeys: string[];
+  /** Specific high-value or low-value signals triggered */
+  matchedSignals: string[];
+  /** ISO timestamp when this assessment was produced */
+  evaluatedAt?: string;
+}
+
+export interface ValueRubric {
+  /** Whether to co-evaluate item learning value inside the classification LLM call */
+  enabled: boolean;
+  /** Signals indicating high learning value (must-read / strong skim) */
+  highValueSignals: string[];
+  /** Signals indicating low value / noise / redundancy (archive / skip) */
+  lowValueSignals: string[];
+  /** Concrete distribution-calibrated guidelines for each tier */
+  tierGuidelines: Record<ValueTier, string>;
+  updatedAt?: string;
+}
+
 export interface PromptProfile {
   version: 1;
   updatedAt: string;
@@ -97,6 +148,8 @@ export interface PromptProfile {
   collectionMetas?: Record<string, CollectionPromptMeta>;
   disambiguationRules: DisambiguationRule[];
   descriptionInjectionMode: DescriptionInjectionMode;
+  /** Personal learning-value triage rubric (synced via Zotero Sync Note) */
+  valueRubric?: ValueRubric;
   importedFromPath?: string;
 }
 
@@ -172,6 +225,10 @@ export interface LLMRecommendation {
   confidence: number;
   needsReview: boolean;
   suggestedTags: string[];
+  /** Lightweight Stage-2 first-pass value hint (v2) */
+  valueHint?: ValueHint;
+  /** @deprecated Legacy v1 value assessment retained only for reading old cached records */
+  valueAssessment?: ValueAssessment;
   rawText?: string;
   model?: string;
   usage?: {
@@ -192,6 +249,11 @@ export interface RecommendationResult {
   confidence: number;
   gateReasons: string[];
   suggestedTags: string[];
+  /** Lightweight Stage-2 first-pass value hint (v2) */
+  valueHint?: ValueHint;
+  /** @deprecated Legacy v1 value assessment retained only for reading old cached records */
+  valueAssessment?: ValueAssessment;
+  appliedValueTier?: ValueTier | null;
   possibleDuplicate: DuplicateHint | null;
   insufficientContent: boolean;
   existingLeafKeys: string[];
@@ -210,8 +272,9 @@ export interface UndoRecord {
   addedCollectionKeys: string[];
   removedCollectionKeys: string[];
   addedTags: string[];
+  removedTags?: string[];
   timestamp: string;
-  source: "auto-filed" | "manual-apply" | "batch-apply";
+  source: "auto-filed" | "manual-apply" | "batch-apply" | "value-tag";
   undone?: boolean;
 }
 
@@ -235,6 +298,9 @@ export interface PluginConfig {
   llmTemperature: number;
   llmTimeoutMs: number;
   allowFullDirectoryFallback: boolean;
+  enableValueAssessment: boolean;
+  autoApplyValueTag: boolean;
+  valueTagPrefix: string;
   enableCloudNoteSync: boolean;
   externalSyncFilePath: string;
   enabledLibraryIDs: number[];
@@ -260,6 +326,9 @@ export const DEFAULT_CONFIG: PluginConfig = {
   llmTemperature: 0.1,
   llmTimeoutMs: 30000,
   allowFullDirectoryFallback: true,
+  enableValueAssessment: true,
+  autoApplyValueTag: false,
+  valueTagPrefix: "val/",
   enableCloudNoteSync: true,
   externalSyncFilePath: "",
   enabledLibraryIDs: [],

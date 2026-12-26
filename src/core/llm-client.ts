@@ -1,9 +1,24 @@
 import {
   DEFAULT_SYSTEM_PROMPT_TEMPLATE,
   estimateTokens,
+  normalizeValueRubric,
   renderSystemPrompt,
+  renderValueRubricBlock,
 } from "./prompt-manager.ts";
 import { selectRelevantDisambiguationRules } from "./taxonomy-parser.ts";
+import {
+  buildStandaloneValuePromptV2,
+  buildTargetPayload,
+  finalizeValueAudit,
+  parseValueAuditStrict,
+  parseValueHintStrict,
+  verifyValueHintAgainstEvidence,
+  type ValueAudit,
+  type ValueEvidence,
+  type ValueGradeResult,
+  type ValueHint,
+  type ValueTarget,
+} from "./value-v2.ts";
 import type {
   CandidateScore,
   CollectionNode,
@@ -14,6 +29,8 @@ import type {
   PluginConfig,
   PromptProfile,
   TaxonomyRuleSet,
+  ValueAssessment,
+  ValueTier,
 } from "./types.ts";
 
 export interface PromptPayload {
@@ -21,7 +38,45 @@ export interface PromptPayload {
   user: string;
   injectedRuleCount: number;
   includedFullDirectory: boolean;
+  includedValueRubric: boolean;
+  closestItemKeys: string[];
+  targetEvidence?: ValueEvidence;
   estimatedTokens: number;
+}
+
+function buildFallbackEvidenceFromItem(item: ItemDocument): ValueEvidence {
+  if (item.evidence && item.evidence.segments.length > 0) {
+    return item.evidence;
+  }
+  const segments: ValueEvidence["segments"] = [];
+  const metaLines: string[] = [];
+  if (item.title.trim()) metaLines.push(`Title: ${item.title.trim()}`);
+  if (item.itemType.trim()) metaLines.push(`Type: ${item.itemType.trim()}`);
+  if (item.creators.length > 0) metaLines.push(`Creators: ${item.creators.slice(0, 6).join(", ")}`);
+  if (item.publicationTitle.trim()) metaLines.push(`Venue/Source: ${item.publicationTitle.trim()}`);
+  if (item.date.trim()) metaLines.push(`Date: ${item.date.trim()}`);
+  if (metaLines.length > 0) {
+    segments.push({ id: "meta_01", kind: "meta", locator: "Metadata", text: metaLines.join("\n") });
+  }
+  const abs = item.abstractNote.trim();
+  if (abs.length >= 25) {
+    segments.push({ id: "abs_01", kind: "abstract", locator: "Abstract", text: abs.slice(0, 2200) });
+  }
+  const body = item.fulltextExcerpt.trim();
+  if (body.length >= 120) {
+    segments.push({ id: "body_01", kind: "body", locator: "Body Excerpt", text: body.slice(0, 3200) });
+  }
+  const coverage: ValueEvidence["coverage"] =
+    body.length >= 900
+      ? "sufficient"
+      : body.length >= 180
+      ? "partial"
+      : abs.length >= 50
+      ? "abstract"
+      : item.title.trim()
+      ? "metadata"
+      : "none";
+  return { coverage, issues: [], segments };
 }
 
 export function buildLLMPrompt(params: {
@@ -30,7 +85,11 @@ export function buildLLMPrompt(params: {
   allTargetCollections: CollectionNode[];
   rules: TaxonomyRuleSet | null;
   promptProfile?: PromptProfile | null;
-  config: Pick<PluginConfig, "leafOnly" | "maxCollections" | "allowFullDirectoryFallback">;
+  config: Pick<
+    PluginConfig,
+    "leafOnly" | "maxCollections" | "allowFullDirectoryFallback"
+  > &
+    Partial<Pick<PluginConfig, "enableValueAssessment">>;
 }): PromptPayload {
   const { item, candidates, allTargetCollections, rules, promptProfile, config } = params;
 
@@ -56,10 +115,17 @@ export function buildLLMPrompt(params: {
       ? effectiveRules.globalNotes.map((n) => `- ${n}`).join("\n")
       : "");
 
+  const rubric = normalizeValueRubric(promptProfile?.valueRubric);
+  const includedValueRubric =
+    (config.enableValueAssessment ?? true) && rubric.enabled;
+  const valueRubricBlock = includedValueRubric ? renderValueRubricBlock(rubric) : "";
+
   const system = renderSystemPrompt({
     template: promptProfile?.systemPromptTemplate || DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     frameworkDesignLogic: frameworkLogic,
     disambiguationBlock: disambigLines.join("\n"),
+    valueRubricBlock,
+    includeValueAssessment: includedValueRubric,
     leafOnly: config.leafOnly,
     maxCollections: config.maxCollections,
   });
@@ -159,12 +225,56 @@ export function buildLLMPrompt(params: {
     }
   }
 
+  // Deduplicated Top-6 closest existing items across BM25 candidates for novelty / duplicate evaluation
+  const closestMap = new Map<
+    string,
+    { itemKey: string; title: string; year: string; score: number; collectionName: string }
+  >();
+  for (const c of candidates) {
+    for (const ex of c.exemplars) {
+      if (!ex.itemKey || ex.itemKey === item.key) continue;
+      const prev = closestMap.get(ex.itemKey);
+      if (!prev || ex.score > prev.score) {
+        closestMap.set(ex.itemKey, {
+          itemKey: ex.itemKey,
+          title: ex.title,
+          year: ex.year,
+          score: ex.score,
+          collectionName: c.collectionName,
+        });
+      }
+    }
+  }
+  const closestItems = Array.from(closestMap.values())
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 6);
+
+  // For Stage-2 joint value_hint screening: provide ONLY clean target.segments (strictly isolated from filing neighbors)
+  let targetEvidence: ValueEvidence | undefined;
+  if (includedValueRubric) {
+    targetEvidence = buildFallbackEvidenceFromItem(item);
+    userLines.push(
+      "",
+      "## Value Hint Target Segments (STRICT ISOLATION: use ONLY target.segments below for value_hint; NEVER use candidates or exemplars above)",
+      JSON.stringify({
+        target: buildTargetPayload({
+          title: item.title || "(untitled)",
+          itemType: item.itemType,
+          evidence: targetEvidence,
+        }),
+      }),
+    );
+  }
+
   const user = userLines.join("\n");
   return {
     system,
     user,
     injectedRuleCount: relevantRules.length,
     includedFullDirectory,
+    includedValueRubric,
+    closestItemKeys: closestItems.map((x) => x.itemKey),
+    targetEvidence,
     estimatedTokens: estimateTokens(system) + estimateTokens(user),
   };
 }
@@ -207,6 +317,7 @@ export function sanitizeLLMRecommendation(
   validKeys: Set<string>,
   maxCollections: number,
   rawText?: string,
+  targetEvidence?: ValueEvidence,
 ): LLMRecommendation {
   const seen = new Set<string>();
   let rejectedAny = false;
@@ -279,12 +390,34 @@ export function sanitizeLLMRecommendation(
     }
   }
 
+  // Parse Stage-2 v2 lightweight value_hint safely (errors isolated so valid filing is never discarded)
+  let valueHint: ValueHint | undefined;
+  const rawHint = parsed.value_hint ?? parsed.valueHint;
+  if (rawHint) {
+    try {
+      const h = parseValueHintStrict(rawHint);
+      if (targetEvidence) {
+        verifyValueHintAgainstEvidence(h, targetEvidence);
+      }
+      valueHint = h;
+    } catch {
+      // Isolate malformed value_hint without invalidating collection assignment
+      valueHint = undefined;
+    }
+  }
+
+  const valueAssessment = parseValueAssessmentObject(
+    parsed.value_assessment ?? parsed.valueAssessment,
+  );
+
   return {
     primary,
     secondary,
     confidence: Number(confidence.toFixed(3)),
     needsReview,
     suggestedTags,
+    valueHint,
+    valueAssessment,
     rawText,
   };
 }
@@ -379,6 +512,7 @@ export async function requestLLMRecommendation(params: {
         validKeys,
         config.maxCollections,
         content,
+        prompt.targetEvidence,
       );
       rec.model = envelope.model ?? config.llmModel;
       if (envelope.usage) {
@@ -400,6 +534,364 @@ export async function requestLLMRecommendation(params: {
   }
 
   throw lastError ?? new Error("LLM request failed");
+}
+
+export function parseValueAssessmentObject(
+  rawVal: unknown,
+  allowedComparedKeys?: Set<string>,
+): ValueAssessment | undefined {
+  if (!rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) {
+    return undefined;
+  }
+  const vObj = rawVal as Record<string, unknown>;
+  const rawTier = String(vObj.tier ?? "").trim().toUpperCase();
+  if (!/^[SABC]$/.test(rawTier)) return undefined;
+
+  let tier = rawTier as ValueTier;
+  const evidenceLimited = Boolean(vObj.evidence_limited ?? vObj.evidenceLimited ?? false);
+
+  // Enforce hard anti-inflation cap if LLM itself marked evidence_limited=true
+  if (evidenceLimited && tier === "S") {
+    tier = "A";
+  }
+
+  let score: number | undefined;
+  const rawScore = Number(vObj.score);
+  if (Number.isFinite(rawScore)) {
+    score = Math.round(Math.max(0, Math.min(100, rawScore)));
+    if (evidenceLimited && score > 82) score = 82;
+    // Enforce tier-score alignment strictly
+    const tierRanges: Record<ValueTier, [number, number]> = {
+      S: [85, 100],
+      A: [68, 84],
+      B: [45, 67],
+      C: [0, 44],
+    };
+    const [minS, maxS] = tierRanges[tier];
+    score = Math.max(minS, Math.min(maxS, score));
+  }
+
+  const verdict = String(vObj.verdict ?? vObj.summary ?? "").trim().slice(0, 160);
+  const coreTakeaway = String(
+    vObj.core_takeaway ?? vObj.coreTakeaway ?? vObj.takeaway ?? "",
+  )
+    .trim()
+    .slice(0, 220);
+  const keyLimitation = String(
+    vObj.key_limitation ?? vObj.keyLimitation ?? vObj.limitation ?? "",
+  )
+    .trim()
+    .slice(0, 220);
+  const readingPlan = String(
+    vObj.reading_plan ?? vObj.readingPlan ?? "",
+  )
+    .trim()
+    .slice(0, 160);
+  const noveltyNote = String(
+    vObj.novelty_note ?? vObj.noveltyNote ?? vObj.novelty ?? "",
+  )
+    .trim()
+    .slice(0, 240);
+
+  let dimensions: ValueAssessment["dimensions"];
+  const rawDim = vObj.dimensions;
+  if (rawDim && typeof rawDim === "object" && !Array.isArray(rawDim)) {
+    const dObj = rawDim as Record<string, unknown>;
+    const clampDim = (v: unknown): number | null => {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return null;
+      return Math.round(Math.max(1, Math.min(5, n)));
+    };
+    const novelty = clampDim(dObj.novelty);
+    const rigor = clampDim(dObj.rigor);
+    const reusability = clampDim(dObj.reusability);
+    if (novelty !== null && rigor !== null && reusability !== null) {
+      dimensions = { novelty, rigor, reusability };
+    }
+  }
+
+  const rawCompared = vObj.compared_keys ?? vObj.comparedItemKeys ?? vObj.comparedKeys;
+  const comparedItemKeys: string[] = [];
+  if (Array.isArray(rawCompared)) {
+    for (const k of rawCompared) {
+      const clean = String(k ?? "").trim();
+      if (!clean || comparedItemKeys.includes(clean)) continue;
+      if (allowedComparedKeys !== undefined && !allowedComparedKeys.has(clean)) {
+        continue;
+      }
+      comparedItemKeys.push(clean);
+      if (comparedItemKeys.length >= 5) break;
+    }
+  }
+
+  const rawSignals = vObj.matched_signals ?? vObj.matchedSignals ?? vObj.signals;
+  const matchedSignals: string[] = [];
+  if (Array.isArray(rawSignals)) {
+    for (const s of rawSignals) {
+      const clean = String(s ?? "").trim();
+      if (clean && matchedSignals.length < 4) {
+        matchedSignals.push(clean.slice(0, 90));
+      }
+    }
+  }
+
+  return {
+    tier,
+    ...(score !== undefined ? { score } : {}),
+    verdict: verdict || `判定为 ${tier} 级学习价值`,
+    ...(coreTakeaway ? { coreTakeaway } : {}),
+    ...(keyLimitation ? { keyLimitation } : {}),
+    ...(readingPlan ? { readingPlan } : {}),
+    noveltyNote,
+    ...(dimensions ? { dimensions } : {}),
+    ...(evidenceLimited ? { evidenceLimited: true } : {}),
+    comparedItemKeys,
+    matchedSignals,
+    evaluatedAt: new Date().toISOString(),
+  };
+}
+
+export async function requestStandaloneValueAssessment(params: {
+  requester: HttpRequester;
+  config: PluginConfig;
+  system: string;
+  user: string;
+  allowedComparedKeys?: Set<string>;
+}): Promise<ValueAssessment> {
+  const { requester, config, system, user, allowedComparedKeys } = params;
+  if (!config.llmBaseUrl.trim() || !config.llmModel.trim()) {
+    throw new Error("请先在设置页配置 LLM Base URL 和 Model");
+  }
+  if (config.llmPreset !== "ollama" && !config.llmApiKey.trim()) {
+    throw new Error("请先在设置页填写 LLM API Key（或切换为本地 Ollama）");
+  }
+
+  const url = normalizeEndpoint(config.llmBaseUrl);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (config.llmApiKey.trim()) {
+    headers["Authorization"] = `Bearer ${config.llmApiKey.trim()}`;
+  }
+
+  const buildBody = (useJsonFormat: boolean): string =>
+    JSON.stringify({
+      model: config.llmModel.trim(),
+      temperature: config.llmTemperature,
+      ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+    });
+
+  let lastError: Error | null = null;
+  let useJsonFormat = true;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await requester({
+        method: "POST",
+        url,
+        headers,
+        body: buildBody(useJsonFormat),
+        timeoutMs: config.llmTimeoutMs,
+      });
+
+      if (res.status === 400 && useJsonFormat && /response_format|json_object/i.test(res.text)) {
+        useJsonFormat = false;
+        continue;
+      }
+
+      if (res.status === 429 || res.status >= 500) {
+        const delayMs = 800 * Math.pow(2, attempt);
+        lastError = new Error(`LLM HTTP ${res.status}: ${res.text.slice(0, 200)}`);
+        if (attempt < 2) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`LLM HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+      }
+
+      const envelope = JSON.parse(res.text) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = envelope.choices?.[0]?.message?.content;
+      if (!content || typeof content !== "string") {
+        throw new Error("Empty LLM value assessment content");
+      }
+
+      const parsedJson = extractJsonObject(content);
+      const rawAssessment =
+        parsedJson.value_assessment ?? parsedJson.valueAssessment ?? parsedJson;
+      const assessment = parseValueAssessmentObject(rawAssessment, allowedComparedKeys);
+      if (!assessment) {
+        throw new Error("LLM response did not include a valid S/A/B/C value tier");
+      }
+      return assessment;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt < 2 && /timeout|network|429|5\d\d/i.test(lastError.message)) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
+        continue;
+      }
+      throw lastError;
+    }
+  }
+
+  throw lastError ?? new Error("Value assessment request failed");
+}
+
+/**
+ * Learning Value System v2: Strictly isolated Standalone Deep Value Audit.
+ * - Sends ONLY target.segments (zero library neighbors, zero old tags, zero user notes).
+ * - Model outputs source, lesson, question, 5 atomic marks (with verbatim quotes), and body limitation.
+ * - Local deterministic verifier checks every quote against target.segments and computes final score/tier.
+ * - Allows at most 1 schema/citation repair pass if the first JSON has minor formatting/citation errors.
+ */
+export async function requestStandaloneValueAuditV2(params: {
+  requester: HttpRequester;
+  config: PluginConfig;
+  target: ValueTarget;
+  customGuidance?: { highSignals?: string[]; lowSignals?: string[] };
+}): Promise<{ audit: ValueAudit | null; result: ValueGradeResult; model: string }> {
+  const { requester, config, target, customGuidance } = params;
+
+  // Short-circuit zero-token pending state when literally no readable text exists
+  if (target.evidence.coverage === "none") {
+    return {
+      audit: null,
+      result: { state: "pending", tier: null, score: null, reason: "none" },
+      model: config.llmModel.trim() || "local",
+    };
+  }
+
+  if (!config.llmBaseUrl.trim() || !config.llmModel.trim()) {
+    throw new Error("请先在设置页配置 LLM Base URL 和 Model");
+  }
+  if (config.llmPreset !== "ollama" && !config.llmApiKey.trim()) {
+    throw new Error("请先在设置页填写 LLM API Key（或切换为本地 Ollama）");
+  }
+
+  const prompt = buildStandaloneValuePromptV2(target, customGuidance);
+  const url = normalizeEndpoint(config.llmBaseUrl);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (config.llmApiKey.trim()) {
+    headers["Authorization"] = `Bearer ${config.llmApiKey.trim()}`;
+  }
+
+  let useJsonFormat = true;
+  let lastError: Error | null = null;
+  let repairFeedback = "";
+  let schemaAttempts = 0;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const messages: Array<{ role: string; content: string }> = [
+        { role: "system", content: prompt.system },
+        { role: "user", content: prompt.user },
+      ];
+      if (repairFeedback) {
+        messages.push({
+          role: "user",
+          content: `上次返回的 JSON 未通过严格校验（原因：${repairFeedback}）。请严格修正并仅输出合法 JSON：确保每个 refs[].id 和 refs[].quote 是 target.segments 中的逐字连续子串，4/5分必须含至少两条不同短引，禁止输出 tier/score/reading_plan，覆盖度非 sufficient/partial 时 marks 与 limitation 全为 null。`,
+        });
+      }
+
+      const res = await requester({
+        method: "POST",
+        url,
+        headers,
+        body: JSON.stringify({
+          model: config.llmModel.trim(),
+          temperature: config.llmTemperature,
+          ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
+          messages,
+        }),
+        timeoutMs: config.llmTimeoutMs,
+      });
+
+      if (res.status === 400 && useJsonFormat && /response_format|json_object/i.test(res.text)) {
+        useJsonFormat = false;
+        continue;
+      }
+
+      if (res.status === 429 || res.status >= 500) {
+        const delayMs = 800 * Math.pow(2, attempt);
+        lastError = new Error(`LLM HTTP ${res.status}: ${res.text.slice(0, 200)}`);
+        if (attempt < 2) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          continue;
+        }
+        throw lastError;
+      }
+
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`LLM HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+      }
+
+      const envelope = JSON.parse(res.text) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        model?: string;
+      };
+      const content = envelope.choices?.[0]?.message?.content;
+      if (!content || typeof content !== "string") {
+        throw new Error("LLM 返回空内容");
+      }
+
+      try {
+        const parsedJson = extractJsonObject(content);
+        const audit = parseValueAuditStrict(parsedJson);
+        const result = finalizeValueAudit(audit, target.evidence, {
+          requireTwoQuotesForHighMarks: true,
+        });
+        return {
+          audit,
+          result,
+          model: envelope.model ?? config.llmModel.trim(),
+        };
+      } catch (valErr) {
+        const msg = valErr instanceof Error ? valErr.message : String(valErr);
+        lastError = new Error(`价值审计校验未通过：${msg}`);
+        if (schemaAttempts === 0) {
+          schemaAttempts++;
+          repairFeedback = msg;
+          continue;
+        }
+        // Final graceful check: if the ONLY issue on repair pass was single quote on a 4/5 mark,
+        // accept verbatim-verified audit rather than failing the user while still rejecting fabricated quotes
+        try {
+          const parsedJson = extractJsonObject(content);
+          const audit = parseValueAuditStrict(parsedJson);
+          const result = finalizeValueAudit(audit, target.evidence, {
+            requireTwoQuotesForHighMarks: false,
+          });
+          return {
+            audit,
+            result,
+            model: envelope.model ?? config.llmModel.trim(),
+          };
+        } catch {
+          throw lastError;
+        }
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt < 2 && /timeout|network|429|5\d\d/i.test(lastError.message)) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
+        continue;
+      }
+      throw lastError;
+    }
+  }
+
+  throw lastError ?? new Error("深度价值审计请求失败");
 }
 
 export async function requestLLMTextCompletion(params: {

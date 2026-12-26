@@ -9,6 +9,7 @@ declare global {
     makeDirectory(path: string, options?: { ignoreExisting?: boolean }): Promise<void>;
     move(source: string, dest: string): Promise<void>;
     remove(path: string, options?: { ignoreAbsent?: boolean }): Promise<void>;
+    getChildren(path: string): Promise<string[]>;
   };
   const PathUtils: {
     join(...parts: string[]): string;

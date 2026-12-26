@@ -1,3 +1,4 @@
+import { VALUE_TIER_V2_META } from "../core/value-v2.ts";
 import type {
   CandidateScore,
   CollectionNode,
@@ -7,7 +8,9 @@ import type {
 import type { SmartCollectionsService } from "../service.ts";
 import { createSvgIcon } from "./icons.ts";
 import { openPromptManagerDialog } from "./prompt-manager-dialog.ts";
+import { openQuickTriageDialog } from "./quick-triage-dialog.ts";
 import { semanticFg, semanticPillStyle, semanticTintBg } from "./theme.ts";
+import { renderLearningValueCard } from "./value-card.ts";
 
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
 
@@ -44,6 +47,8 @@ export class ItemPaneSectionUI {
   private activeBodies = new Set<TrackedSection>();
   private unsubscribe: (() => void) | null = null;
   private loadingKeys = new Set<string>();
+  private valueLoadingKeys = new Set<string>();
+  private valueStageByKey = new Map<string, string>();
   private autoTriggeredKeys = new Set<string>();
 
   constructor(
@@ -181,18 +186,31 @@ export class ItemPaneSectionUI {
     try {
       const { currentNodes, currentKeySet } = this.getLiveCurrentCollections(item);
       const { rec, isLivePreview } = this.resolveRecommendation(item);
+      const vm = this.service.getValueViewModel(item);
+
+      // Single Source of Truth collapsed summary: explicitly distinguishes model rating vs manual tag
+      const valParts: string[] = [];
+      if (vm.snapshot?.result.state === "rated") {
+        valParts.push(`评估 ${vm.snapshot.result.tier}·${vm.snapshot.result.score}`);
+      } else if (vm.snapshot?.result.state === "pending") {
+        valParts.push("价值待核");
+      }
+      if (vm.manualTier) {
+        valParts.push(`标${vm.manualTier}`);
+      }
+      const tierPrefix = valParts.length > 0 ? `[${valParts.join(" / ")}] · ` : "";
       const prefix = currentNodes.length === 0 ? "未归档" : `已添加 ${currentNodes.length}`;
       if (!rec) {
-        setSectionSummary(prefix);
+        setSectionSummary(`${tierPrefix}${prefix}`);
         return;
       }
       if (isLivePreview) {
-        setSectionSummary(`${prefix} · BM25 已召回 ${rec.candidates.length} 候选（待 LLM 判定）`);
+        setSectionSummary(`${tierPrefix}${prefix} · BM25 已召回 ${rec.candidates.length} 候选（待 LLM 判定）`);
         return;
       }
       const addableCount = rec.selected.filter((s) => !currentKeySet.has(s.key)).length;
       const suffix = addableCount > 0 ? `LLM 推荐新增 ${addableCount}` : "已对齐 ✓";
-      setSectionSummary(`${prefix} · ${suffix}`);
+      setSectionSummary(`${tierPrefix}${prefix} · ${suffix}`);
     } catch {
       // ignore
     }
@@ -224,6 +242,7 @@ export class ItemPaneSectionUI {
     const { rec, isLivePreview } = this.resolveRecommendation(item);
     const undoRec = this.service.getLatestUndoForItem(itemKey);
     const isLoading = this.loadingKeys.has(itemKey);
+    const isValueLoading = this.valueLoadingKeys.has(itemKey);
     const idxStatus = this.service.getIndexStatus();
 
     this.updateCollapsedSummary(item, setSectionSummary);
@@ -290,6 +309,18 @@ export class ItemPaneSectionUI {
       void this.triggerAnalysis(itemID, itemKey, true, body, item, setSectionSummary);
     });
 
+    const btnQuickTriage = el(doc, "button", {
+      type: "button",
+      title: "粘贴任意一段描述，即时判断应归属目录与学习价值",
+      style:
+        "display:inline-flex;align-items:center;gap:4px;padding:4px 7px;border-radius:6px;border:1px solid var(--color-border, rgba(128,128,128,0.35));background:transparent;color:inherit;cursor:pointer;font-size:11px;white-space:nowrap;",
+    });
+    btnQuickTriage.appendChild(createSvgIcon(doc, "search", 11));
+    btnQuickTriage.appendChild(doc.createTextNode("文本快查"));
+    btnQuickTriage.addEventListener("click", () => {
+      openQuickTriageDialog(this.service);
+    });
+
     const btnPromptMgr = el(doc, "button", {
       type: "button",
       style:
@@ -303,6 +334,7 @@ export class ItemPaneSectionUI {
 
     toolbar.appendChild(btnHybrid);
     toolbar.appendChild(btnBm25);
+    toolbar.appendChild(btnQuickTriage);
     toolbar.appendChild(btnPromptMgr);
 
     if (undoRec) {
@@ -396,6 +428,31 @@ export class ItemPaneSectionUI {
       dupBox.appendChild(dupLink);
       root.appendChild(dupBox);
     }
+
+    // --- Learning Value System v2 Card (Single Source of Truth ViewModel) ---
+    const vm = this.service.getValueViewModel(item);
+    root.appendChild(
+      renderLearningValueCard({
+        doc,
+        vm,
+        valueTagPrefix: cfg.valueTagPrefix,
+        isLoading: isValueLoading,
+        loadingStageText: this.valueStageByKey.get(itemKey),
+        compact: true,
+        onEvaluate: () => {
+          void this.triggerStandaloneValueAudit(itemID, itemKey, body, item, setSectionSummary);
+        },
+        onOpenRubric: () => {
+          openPromptManagerDialog(this.service, { initialTab: "value" });
+        },
+        onSelectManualTier: (nextTier) => {
+          void this.service.applyItemValueTag(itemID, itemKey, nextTier);
+        },
+        onJumpToItem: (targetKey) => {
+          this.jumpToItemKey(targetKey);
+        },
+      }),
+    );
 
     // Build lookup maps for recommended items
     const recSelectedMap = new Map<string, SelectedCollection>();
@@ -944,6 +1001,53 @@ export class ItemPaneSectionUI {
       );
     } finally {
       this.loadingKeys.delete(itemKey);
+      this.renderBody(body, item, setSectionSummary);
+    }
+  }
+
+  private async triggerStandaloneValueAudit(
+    itemID: number,
+    itemKey: string,
+    body: HTMLElement,
+    item: any,
+    setSectionSummary?: (summary: string) => void,
+  ): Promise<void> {
+    this.valueLoadingKeys.add(itemKey);
+    this.valueStageByKey.set(itemKey, "正在准备正文与章节结构...");
+    this.renderBody(body, item, setSectionSummary);
+    try {
+      const res = await this.service.evaluateItemValue(itemID, {
+        waitForFulltext: true,
+        autoApplyTag: this.service.getConfig().autoApplyValueTag,
+        useLongDocAgent: true,
+        onProgress: (stageMsg) => {
+          this.valueStageByKey.set(itemKey, stageMsg);
+          this.renderBody(body, item, setSectionSummary);
+        },
+      });
+      if (res) {
+        const { snapshot, decision } = res;
+        if (snapshot.result.state === "rated") {
+          const meta = VALUE_TIER_V2_META[snapshot.result.tier];
+          this.service.showToast(
+            `学习价值 · ${meta.label} (${snapshot.result.score}/100)`,
+            snapshot.audit?.lesson?.text || decision.headline,
+          );
+        } else {
+          this.service.showToast(
+            "学习价值 · 待核（证据不足）",
+            decision.reasons[0] || decision.headline,
+          );
+        }
+      }
+    } catch (err) {
+      this.service.showToast(
+        "Smart Collections · 价值评估失败",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      this.valueLoadingKeys.delete(itemKey);
+      this.valueStageByKey.delete(itemKey);
       this.renderBody(body, item, setSectionSummary);
     }
   }

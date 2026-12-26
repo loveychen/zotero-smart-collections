@@ -78,6 +78,15 @@ export function loadConfig(): PluginConfig {
     allowFullDirectoryFallback: Boolean(
       getPref<boolean>("allowFullDirectoryFallback", DEFAULT_CONFIG.allowFullDirectoryFallback),
     ),
+    enableValueAssessment: Boolean(
+      getPref<boolean>("enableValueAssessment", DEFAULT_CONFIG.enableValueAssessment),
+    ),
+    autoApplyValueTag: Boolean(
+      getPref<boolean>("autoApplyValueTag", DEFAULT_CONFIG.autoApplyValueTag),
+    ),
+    valueTagPrefix:
+      getPref<string>("valueTagPrefix", DEFAULT_CONFIG.valueTagPrefix).trim() ||
+      DEFAULT_CONFIG.valueTagPrefix,
     enableCloudNoteSync: Boolean(
       getPref<boolean>("enableCloudNoteSync", DEFAULT_CONFIG.enableCloudNoteSync),
     ),
@@ -113,6 +122,12 @@ export function saveConfig(patch: Partial<PluginConfig>): PluginConfig {
   if (patch.llmTimeoutMs !== undefined) setPref("llmTimeoutMs", patch.llmTimeoutMs);
   if (patch.allowFullDirectoryFallback !== undefined)
     setPref("allowFullDirectoryFallback", patch.allowFullDirectoryFallback);
+  if (patch.enableValueAssessment !== undefined)
+    setPref("enableValueAssessment", patch.enableValueAssessment);
+  if (patch.autoApplyValueTag !== undefined)
+    setPref("autoApplyValueTag", patch.autoApplyValueTag);
+  if (patch.valueTagPrefix !== undefined)
+    setPref("valueTagPrefix", patch.valueTagPrefix.trim() || DEFAULT_CONFIG.valueTagPrefix);
   if (patch.enableCloudNoteSync !== undefined)
     setPref("enableCloudNoteSync", patch.enableCloudNoteSync);
   if (patch.externalSyncFilePath !== undefined)

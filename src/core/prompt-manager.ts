@@ -1,4 +1,5 @@
 import { parseTaxonomyMarkdown } from "./taxonomy-parser.ts";
+import { renderValueHintRubricBlock } from "./value-v2.ts";
 import type {
   AnchorItemRef,
   CollectionNode,
@@ -7,6 +8,8 @@ import type {
   ItemDocument,
   PromptProfile,
   TaxonomyRuleSet,
+  ValueRubric,
+  ValueTier,
 } from "./types.ts";
 
 export const DEFAULT_SYSTEM_PROMPT_TEMPLATE = `You are a precision academic librarian executing Stage 2 (Item-to-Collection Classification) in a Zotero library.
@@ -30,6 +33,250 @@ export const DEFAULT_FRAMEWORK_DESIGN_LOGIC = `1. 职责正交（Collection vs T
 3. 准入与排除优先：逐条核对候选目录的「准入规则」与「排除规则」，不凭标题表面词汇机械匹配。`;
 
 export const OUTPUT_JSON_SCHEMA_HINT = `{"primary":{"key":"COLLECTION_KEY","reason":"One concise sentence citing the matched admission criterion"},"secondary":[{"key":"COLLECTION_KEY","reason":"One concise sentence"}],"confidence":0.0,"needs_review":false,"suggested_tags":["optional-short-tag"]}`;
+
+export const OUTPUT_JSON_SCHEMA_WITH_VALUE_HINT = `{"primary":{"key":"COLLECTION_KEY","reason":"One concise sentence citing the matched admission criterion"},"secondary":[{"key":"COLLECTION_KEY","reason":"One concise sentence"}],"confidence":0.0,"needs_review":false,"suggested_tags":["optional-short-tag"],"value_hint":{"source":{"genre":"research|engineering|synthesis|retelling|bulletin|unknown","origin":"primary|secondary|mixed|unknown","basis":{"text":"简明归属依据","refs":[{"id":"meta_01","quote":"verbatim substring"}]}},"lesson":{"text":"读完能改变判断的一条具体知识（无则null）","refs":[{"id":"abs_01","quote":"verbatim substring"}]},"question":"一个值得去原文核实的关键问题（无则null）"}}`;
+
+export const STANDALONE_VALUE_JSON_SCHEMA_HINT = `{"source":{"genre":"research|engineering|synthesis|retelling|bulletin|unknown","origin":"primary|secondary|mixed|unknown","basis":{"text":"...","refs":[{"id":"meta_01","quote":"..."}]}},"lesson":{"text":"...","refs":[{"id":"body_01","quote":"..."}]},"question":"...","marks":{"gain":{"refs":[{"id":"body_01","quote":"..."}],"why":"...","level":4},"mechanism":null,"warrant":null,"transfer":null,"density":null},"limitation":null}`;
+
+export const VALUE_TIER_META: Record<
+  ValueTier,
+  {
+    shortLabel: string;
+    label: string;
+    tagSuffix: string;
+    accentVar: "--accent-green" | "--accent-blue" | "--accent-yellow" | "--accent-red";
+    fallbackHex: string;
+  }
+> = {
+  S: {
+    shortLabel: "S · 必精读",
+    label: "S 级 · 必精读",
+    tagSuffix: "S-必精读",
+    accentVar: "--accent-green",
+    fallbackHex: "#16a34a",
+  },
+  A: {
+    shortLabel: "A · 值得速览",
+    label: "A 级 · 值得速览",
+    tagSuffix: "A-值得速览",
+    accentVar: "--accent-blue",
+    fallbackHex: "#2563eb",
+  },
+  B: {
+    shortLabel: "B · 留档备查",
+    label: "B 级 · 留档备查",
+    tagSuffix: "B-留档备查",
+    accentVar: "--accent-yellow",
+    fallbackHex: "#d97706",
+  },
+  C: {
+    shortLabel: "C · 建议跳过",
+    label: "C 级 · 建议跳过",
+    tagSuffix: "C-建议跳过",
+    accentVar: "--accent-red",
+    fallbackHex: "#dc2626",
+  },
+};
+
+export const DEFAULT_VALUE_RUBRIC: ValueRubric = {
+  enabled: true,
+  highValueSignals: [
+    "能够改写默认判断、区分易混淆方案或揭示关键失效边界的机制性理解",
+    "具备清晰条件约束、可迁移复用或可独立重建的工程实践、故障复盘与推导",
+    "同一主张下的一手原始研究、可靠反例或带有独立复现与深度整合的优质教学",
+  ],
+  lowValueSignals: [
+    "仅有口号、榜单数字、发布通告或无因果解释的工具清单，读完无法改变后续决策",
+    "拿单一孤例过度外推或借权威背书，缺少可核查的观察、推导或失败条件说明",
+    "无独立推导、复现或勘误增量的纯二手摘要搬运与营销公关软文",
+  ],
+  tierGuidelines: {
+    S: "高杠杆知识（85–100 分，需认知增益/迁移/论证均 ≥4 且机制 ≥3）：值得反复学习、重建与长期沉淀",
+    A: "值得专题研读（68–84 分）：有明确而重要的学习收益，聚焦关键机制与验证边界",
+    B: "局部可用（45–67 分）：存在可按需查阅的局部贡献或启发，适合选择性阅读",
+    C: "收益有限（0–44 分）：实质认知变化与可迁移收益有限，通常只需提取事实或追溯原始出处",
+  },
+};
+
+export function createDefaultValueRubric(): ValueRubric {
+  return {
+    enabled: DEFAULT_VALUE_RUBRIC.enabled,
+    highValueSignals: [...DEFAULT_VALUE_RUBRIC.highValueSignals],
+    lowValueSignals: [...DEFAULT_VALUE_RUBRIC.lowValueSignals],
+    tierGuidelines: { ...DEFAULT_VALUE_RUBRIC.tierGuidelines },
+  };
+}
+
+export function normalizeValueRubric(raw?: Partial<ValueRubric> | null): ValueRubric {
+  const base = createDefaultValueRubric();
+  if (!raw || typeof raw !== "object") return base;
+  const cleanList = (arr: unknown, fallback: string[]): string[] => {
+    if (!Array.isArray(arr)) return fallback;
+    const out = arr.map((s) => String(s).trim()).filter(Boolean);
+    return out;
+  };
+  const tg = (raw.tierGuidelines ?? {}) as Partial<Record<ValueTier, string>>;
+  return {
+    enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : base.enabled,
+    highValueSignals: cleanList(raw.highValueSignals, base.highValueSignals),
+    lowValueSignals: cleanList(raw.lowValueSignals, base.lowValueSignals),
+    tierGuidelines: {
+      S: typeof tg.S === "string" && tg.S.trim() ? tg.S.trim() : base.tierGuidelines.S,
+      A: typeof tg.A === "string" && tg.A.trim() ? tg.A.trim() : base.tierGuidelines.A,
+      B: typeof tg.B === "string" && tg.B.trim() ? tg.B.trim() : base.tierGuidelines.B,
+      C: typeof tg.C === "string" && tg.C.trim() ? tg.C.trim() : base.tierGuidelines.C,
+    },
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : undefined,
+  };
+}
+
+export function formatValueTag(tier: ValueTier, prefix = "val/"): string {
+  const cleanPrefix = prefix.trim() || "val/";
+  return `${cleanPrefix}${VALUE_TIER_META[tier].tagSuffix}`;
+}
+
+export function isValueTag(tag: string, prefix = "val/"): boolean {
+  const cleanPrefix = (prefix.trim() || "val/").toLowerCase();
+  const lower = tag.trim().toLowerCase();
+  if (!lower.startsWith(cleanPrefix)) return false;
+  const rest = lower.slice(cleanPrefix.length);
+  return /^[sabc](?:$|[-_\s:])/i.test(rest);
+}
+
+export function parseValueTierFromTags(tags: string[], prefix = "val/"): ValueTier | null {
+  const cleanPrefix = (prefix.trim() || "val/").toLowerCase();
+  for (const raw of tags) {
+    const lower = raw.trim().toLowerCase();
+    if (!lower.startsWith(cleanPrefix)) continue;
+    const rest = lower.slice(cleanPrefix.length);
+    const m = rest.match(/^([sabc])(?:$|[-_\s:])/i);
+    if (m && m[1]) {
+      return m[1].toUpperCase() as ValueTier;
+    }
+  }
+  return null;
+}
+
+export function renderValueRubricBlock(_rubric?: ValueRubric): string {
+  return renderValueHintRubricBlock();
+}
+
+/**
+ * Dedicated Standalone Deep Learning-Value Assessment Prompt for existing library items.
+ * Allocates 100% of LLM attention to evaluating the item's intellectual value, rigor,
+ * and marginal novelty relative to the user's closest existing papers (with abstracts & years).
+ */
+export function buildStandaloneValuePrompt(params: {
+  item: ItemDocument;
+  currentCollectionNames: string[];
+  closestItems: Array<{
+    itemKey: string;
+    title: string;
+    year: string;
+    score: number;
+    collectionNames: string[];
+    abstractSnippet?: string;
+    tags?: string[];
+  }>;
+  rubric: ValueRubric;
+  frameworkDesignLogic?: string;
+}): { system: string; user: string; estimatedTokens: number } {
+  const { item, currentCollectionNames, closestItems, rubric, frameworkDesignLogic } = params;
+
+  const systemParts: string[] = [
+    "You are an uncompromising top-tier AI/CS conference Area Chair and principal research architect performing a dedicated Learning Value Audit on a single Zotero library item.",
+    "Your sole mission: help the researcher decide whether this item deserves 30+ minutes of deep study (S), a 10-minute skim (A), silent archival (B), or immediate skip/pruning (C).",
+    "Do NOT recommend collections; focus 100% of your analytical depth on intellectual substance, methodological rigor, reusable insight, and marginal delta over what the researcher already owns.",
+    "",
+    renderValueRubricBlock(rubric),
+  ];
+
+  if (frameworkDesignLogic?.trim()) {
+    systemParts.push(
+      "",
+      "## Researcher's Knowledge Domain Context",
+      frameworkDesignLogic.trim().slice(0, 900),
+    );
+  }
+
+  systemParts.push(
+    "",
+    "## Output Format (STRICT JSON ONLY — no markdown commentary outside JSON)",
+    STANDALONE_VALUE_JSON_SCHEMA_HINT,
+  );
+
+  const system = systemParts.join("\n");
+
+  const bodyLen = (item.abstractNote?.trim().length ?? 0) + (item.fulltextExcerpt?.trim().length ?? 0);
+  const userLines: string[] = [
+    "## Target Item to Audit",
+    `Key: [${item.key}]`,
+    `Title: ${item.title || "(untitled)"}`,
+    `Type: ${item.itemType}`,
+  ];
+  if (item.date) userLines.push(`Date/Year: ${item.date}`);
+  if (item.creators.length > 0) {
+    userLines.push(`Authors/Creators: ${item.creators.slice(0, 8).join(", ")}`);
+  }
+  if (item.publicationTitle) {
+    userLines.push(`Venue/Source: ${item.publicationTitle}`);
+  }
+  if (item.url) {
+    userLines.push(`URL: ${item.url.slice(0, 180)}`);
+  }
+  if (currentCollectionNames.length > 0) {
+    userLines.push(`Currently Filed In: ${currentCollectionNames.join(" | ")}`);
+  }
+  if (item.tags.length > 0) {
+    userLines.push(`Tags: ${item.tags.slice(0, 12).join(", ")}`);
+  }
+  if (bodyLen < 120) {
+    userLines.push(
+      `[WARNING: Sparse content — only ${bodyLen} chars of abstract/fulltext available. You MUST set evidence_limited=true and avoid hype-based S inflation.]`,
+    );
+  }
+  if (item.abstractNote) {
+    userLines.push("", "### Abstract", item.abstractNote.slice(0, 2600));
+  }
+  if (item.notesExcerpt) {
+    userLines.push("", "### Existing Researcher Notes", item.notesExcerpt.slice(0, 1000));
+  }
+  if (item.fulltextExcerpt) {
+    userLines.push(
+      "",
+      "### Fulltext Excerpt (Head + Conclusion / Key Findings)",
+      item.fulltextExcerpt.slice(0, 4800),
+    );
+  }
+
+  userLines.push(
+    "",
+    "## Closest Existing Papers Already in Researcher's Library (Cross-Library Novelty & Obsolescence Reference)",
+  );
+  if (closestItems.length > 0) {
+    for (const ex of closestItems) {
+      const colStr = ex.collectionNames.length > 0 ? ex.collectionNames.join(", ") : "Unfiled";
+      const valTag = ex.tags?.find((t) => /^(?:#?val\/|value\/)[sabc]/i.test(t));
+      userLines.push(
+        `- [${ex.itemKey}] "${ex.title.slice(0, 120)}"${ex.year ? ` (${ex.year})` : ""} · Collections: [${colStr}]${valTag ? ` · Existing Tag: ${valTag}` : ""} · BM25 sim=${ex.score.toFixed(2)}`,
+      );
+      if (ex.abstractSnippet) {
+        userLines.push(`  Abstract snippet: ${ex.abstractSnippet.slice(0, 240)}`);
+      }
+    }
+  } else {
+    userLines.push(
+      "(No closely matching existing items found in the library — evaluate standalone merit and whether this fills a genuine gap.)",
+    );
+  }
+
+  const user = userLines.join("\n");
+  return {
+    system,
+    user,
+    estimatedTokens: estimateTokens(system) + estimateTokens(user),
+  };
+}
 
 export function createEmptyCollectionSpec(): CollectionSpec {
   return {
@@ -158,6 +405,7 @@ export function normalizePromptProfile(raw?: Partial<PromptProfile> | null): Pro
       : [],
     descriptionInjectionMode:
       raw.descriptionInjectionMode === "all-targets" ? "all-targets" : "candidates-only",
+    valueRubric: normalizeValueRubric(raw.valueRubric),
     importedFromPath: raw.importedFromPath,
   };
 }
@@ -171,6 +419,7 @@ export function createDefaultPromptProfile(): PromptProfile {
     collectionSpecs: {},
     disambiguationRules: [],
     descriptionInjectionMode: "candidates-only",
+    valueRubric: createDefaultValueRubric(),
   };
 }
 
@@ -377,6 +626,8 @@ export function renderSystemPrompt(params: {
   template: string;
   frameworkDesignLogic: string;
   disambiguationBlock: string;
+  valueRubricBlock?: string;
+  includeValueAssessment?: boolean;
   leafOnly: boolean;
   maxCollections: number;
 }): string {
@@ -384,6 +635,8 @@ export function renderSystemPrompt(params: {
     template,
     frameworkDesignLogic,
     disambiguationBlock,
+    valueRubricBlock = "",
+    includeValueAssessment = false,
     leafOnly,
     maxCollections,
   } = params;
@@ -402,19 +655,30 @@ export function renderSystemPrompt(params: {
     ? `## Relevant Disambiguation Rules (MUST FOLLOW)\n${disambiguationBlock.trim()}`
     : "";
 
+  const schemaHint = includeValueAssessment
+    ? OUTPUT_JSON_SCHEMA_WITH_VALUE_HINT
+    : OUTPUT_JSON_SCHEMA_HINT;
+
   let rendered = tpl
     .replaceAll("{{MAX_COLLECTIONS}}", String(maxCollections))
     .replaceAll("{{MAX_SECONDARY}}", String(maxSecondary))
     .replaceAll("{{LEAF_RULE}}", leafRule)
-    .replaceAll("{{OUTPUT_SCHEMA}}", OUTPUT_JSON_SCHEMA_HINT)
+    .replaceAll("{{OUTPUT_SCHEMA}}", schemaHint)
     .replaceAll("{{FRAMEWORK_LOGIC}}", frameworkSection)
-    .replaceAll("{{DISAMBIGUATION_RULES}}", disambigSection);
+    .replaceAll("{{DISAMBIGUATION_RULES}}", disambigSection)
+    .replaceAll("{{VALUE_RUBRIC}}", valueRubricBlock.trim());
 
   if (frameworkSection && !tpl.includes("{{FRAMEWORK_LOGIC}}")) {
     rendered += `\n\n${frameworkSection}`;
   }
   if (disambigSection && !tpl.includes("{{DISAMBIGUATION_RULES}}")) {
     rendered += `\n\n${disambigSection}`;
+  }
+  if (valueRubricBlock.trim() && !tpl.includes("{{VALUE_RUBRIC}}")) {
+    rendered += `\n\n${valueRubricBlock.trim()}`;
+  }
+  if (includeValueAssessment && !tpl.includes("{{OUTPUT_SCHEMA}}")) {
+    rendered += `\n\n## Required Value Assessment JSON Field\nInclude \`value_assessment\` in the JSON response: ${OUTPUT_JSON_SCHEMA_WITH_VALUE_HINT}`;
   }
 
   return rendered.replace(/\n{3,}/g, "\n\n").trim();

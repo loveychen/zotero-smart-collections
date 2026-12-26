@@ -1,3 +1,9 @@
+import {
+  formatSourceClassLabel,
+  VALUE_COVERAGE_LABELS,
+  VALUE_TIER_V2_META,
+  type ValueSnapshotV2,
+} from "../core/value-v2.ts";
 import type { RecommendationResult } from "../core/types.ts";
 import type { BatchRunControl, SmartCollectionsService } from "../service.ts";
 import { syncDialogTheme } from "./theme.ts";
@@ -6,6 +12,7 @@ export interface BatchDialogParams {
   title: string;
   itemIDs: number[];
   defaultForceBM25: boolean;
+  defaultMode?: "confirm" | "hybrid-auto" | "bm25-only" | "value-only";
 }
 
 interface PendingDialogState {
@@ -29,11 +36,13 @@ interface RowState {
   phase: RowPhase;
   detailNote: string;
   rec: RecommendationResult | null;
+  valueSnap: ValueSnapshotV2 | null;
   checked: boolean;
   // Live DOM handles for flicker-free in-place updates
   tr?: HTMLTableRowElement;
   cb?: HTMLInputElement;
   tdTier?: HTMLTableCellElement;
+  tdValue?: HTMLTableCellElement;
   tdCols?: HTMLTableCellElement;
   tdReason?: HTMLTableCellElement;
 }
@@ -106,20 +115,29 @@ export function initBatchDialogWindow(win: Window): void {
   const btnStop = doc.getElementById("sc-batch-stop") as HTMLButtonElement | null;
   const btnApplyAll = doc.getElementById("sc-batch-apply-all") as HTMLButtonElement | null;
   const selectAllCb = doc.getElementById("sc-batch-select-all") as HTMLInputElement | null;
+  const applyValTagsCb = doc.getElementById("sc-batch-apply-val-tags") as HTMLInputElement | null;
   const statusEl = doc.getElementById("sc-batch-status");
   const selectedCountEl = doc.getElementById("sc-batch-selected-count");
   const progressFill = doc.getElementById("sc-batch-progress-fill") as HTMLElement | null;
   const tbody = doc.getElementById("sc-batch-tbody");
 
   if (titleEl) titleEl.textContent = params.title;
+  if (applyValTagsCb) applyValTagsCb.checked = service.getConfig().autoApplyValueTag;
 
   let activeFilter = "all";
   let isBusy = false;
-  const modeCtl = bindSegmented(
-    modeGroup,
-    params.defaultForceBM25 ? "bm25-only" : "confirm",
-    () => {},
-  );
+  const initialMode =
+    params.defaultMode ?? (params.defaultForceBM25 ? "bm25-only" : "confirm");
+  const modeCtl = bindSegmented(modeGroup, initialMode, (nextMode) => {
+    if (nextMode === "value-only" && applyValTagsCb) {
+      applyValTagsCb.checked = true;
+      for (const row of rowOrder) updateRowCells(row);
+      updateSelectedCount();
+    }
+  });
+  if (initialMode === "value-only" && applyValTagsCb) {
+    applyValTagsCb.checked = true;
+  }
   const defaultConc = String(
     [2, 4, 6, 8].includes(service.getConfig().batchConcurrency)
       ? service.getConfig().batchConcurrency
@@ -137,14 +155,20 @@ export function initBatchDialogWindow(win: Window): void {
     if (statusEl) statusEl.textContent = text;
   };
 
-  const isRowActionable = (row: RowState): boolean =>
-    Boolean(
-      row.rec &&
-        row.rec.selected.length > 0 &&
-        row.phase !== "applied" &&
-        row.phase !== "writing" &&
-        !row.rec.applied,
-    );
+  const isRowActionable = (row: RowState): boolean => {
+    if (row.phase === "applied" || row.phase === "writing" || row.rec?.applied) {
+      return false;
+    }
+    const ratedTier =
+      row.valueSnap?.result.state === "rated" ? row.valueSnap.result.tier : null;
+    if (modeCtl.getValue() === "value-only") {
+      // Strictly never check/apply `pending` rows so existing user tags are protected
+      return Boolean(ratedTier);
+    }
+    const hasCols = Boolean(row.rec && row.rec.selected.length > 0);
+    const hasValTag = Boolean(applyValTagsCb?.checked && ratedTier);
+    return hasCols || hasValTag;
+  };
 
   const updateSelectedCount = (): void => {
     let checkedN = 0;
@@ -173,11 +197,20 @@ export function initBatchDialogWindow(win: Window): void {
     if (activeFilter === "applied") {
       return row.phase === "applied" || Boolean(row.rec?.applied);
     }
+    if (activeFilter === "val-pending") {
+      return row.valueSnap?.result.state === "pending";
+    }
+    if (activeFilter.startsWith("val-")) {
+      const want = activeFilter.slice(4);
+      return (
+        row.valueSnap?.result.state === "rated" && row.valueSnap.result.tier === want
+      );
+    }
     return true;
   };
 
   const updateRowCells = (row: RowState): void => {
-    if (!row.tr || !row.cb || !row.tdTier || !row.tdCols || !row.tdReason) return;
+    if (!row.tr || !row.cb || !row.tdTier || !row.tdValue || !row.tdCols || !row.tdReason) return;
 
     row.tr.style.display = shouldRowBeVisible(row) ? "" : "none";
     row.tr.className =
@@ -242,7 +275,54 @@ export function initBatchDialogWindow(win: Window): void {
       row.tdTier.appendChild(sub);
     }
 
-    // 2) Recommended collections cell
+    // 2) Learning Value v2 cell
+    row.tdValue.textContent = "";
+    const snap = row.valueSnap;
+    const hint = row.rec?.valueHint;
+    if (snap) {
+      if (snap.result.state === "rated") {
+        const vPill = doc.createElement("span");
+        vPill.className = `pill val-${snap.result.tier}`;
+        vPill.textContent = `${VALUE_TIER_V2_META[snap.result.tier].shortLabel} · ${snap.result.score}`;
+        row.tdValue.appendChild(vPill);
+      } else {
+        const pPill = doc.createElement("span");
+        pPill.className = "pill review";
+        pPill.textContent = `◌ 待核 · ${VALUE_COVERAGE_LABELS[snap.evidence.coverage]}`;
+        row.tdValue.appendChild(pPill);
+      }
+
+      if (snap.audit?.source) {
+        const srcNote = doc.createElement("div");
+        srcNote.className = "row-subnote";
+        srcNote.textContent = formatSourceClassLabel(snap.audit.source);
+        row.tdValue.appendChild(srcNote);
+      }
+      if (snap.audit?.lesson?.text) {
+        const vNote = doc.createElement("div");
+        vNote.className = "row-subnote";
+        vNote.textContent = snap.audit.lesson.text;
+        row.tdValue.appendChild(vNote);
+      }
+    } else if (hint) {
+      const hPill = doc.createElement("span");
+      hPill.className = "pill offline";
+      hPill.textContent = formatSourceClassLabel(hint.source);
+      row.tdValue.appendChild(hPill);
+      if (hint.lesson?.text) {
+        const hNote = doc.createElement("div");
+        hNote.className = "row-subnote";
+        hNote.textContent = hint.lesson.text;
+        row.tdValue.appendChild(hNote);
+      }
+    } else {
+      const dash = doc.createElement("span");
+      dash.className = "muted";
+      dash.textContent = row.phase === "analyzing" ? "深度审计中..." : "—";
+      row.tdValue.appendChild(dash);
+    }
+
+    // 3) Recommended collections cell
     row.tdCols.textContent = "";
     if (!row.rec) {
       const placeholder = doc.createElement("span");
@@ -298,12 +378,23 @@ export function initBatchDialogWindow(win: Window): void {
       row.tdCols.appendChild(wrap);
     }
 
-    // 3) Reasoning cell
-    row.tdReason.textContent = row.rec
-      ? row.rec.selected[0]?.reason || row.rec.gateReasons.join("；") || ""
-      : row.phase === "failed"
-      ? row.detailNote
-      : "";
+    // 4) Reasoning cell
+    if (modeCtl.getValue() === "value-only" && row.valueSnap) {
+      const a = row.valueSnap.audit;
+      const parts: string[] = [];
+      if (a?.limitation?.text) parts.push(`边界：${a.limitation.text}`);
+      if (a?.question) parts.push(`待核：${a.question}`);
+      if (row.valueSnap.result.state === "pending") {
+        parts.push(`覆盖度：${VALUE_COVERAGE_LABELS[row.valueSnap.evidence.coverage]}`);
+      }
+      row.tdReason.textContent = parts.join(" ｜ ") || a?.lesson?.text || "";
+    } else if (row.rec) {
+      const baseReason = row.rec.selected[0]?.reason || row.rec.gateReasons.join("；") || "";
+      const q = row.rec.valueHint?.question;
+      row.tdReason.textContent = q ? `${baseReason}${baseReason ? " ｜ 待核：" : "待核："}${q}` : baseReason;
+    } else {
+      row.tdReason.textContent = row.phase === "failed" ? row.detailNote : "";
+    }
   };
 
   const createRowDom = (row: RowState): void => {
@@ -325,6 +416,7 @@ export function initBatchDialogWindow(win: Window): void {
     tdTitle.textContent = row.title;
 
     const tdTier = doc.createElement("td");
+    const tdValue = doc.createElement("td");
     const tdCols = doc.createElement("td");
     const tdReason = doc.createElement("td");
     tdReason.className = "muted";
@@ -332,6 +424,7 @@ export function initBatchDialogWindow(win: Window): void {
     tr.appendChild(tdCheck);
     tr.appendChild(tdTitle);
     tr.appendChild(tdTier);
+    tr.appendChild(tdValue);
     tr.appendChild(tdCols);
     tr.appendChild(tdReason);
     tbody.appendChild(tr);
@@ -339,6 +432,7 @@ export function initBatchDialogWindow(win: Window): void {
     row.tr = tr;
     row.cb = cb;
     row.tdTier = tdTier;
+    row.tdValue = tdValue;
     row.tdCols = tdCols;
     row.tdReason = tdReason;
     updateRowCells(row);
@@ -356,10 +450,17 @@ export function initBatchDialogWindow(win: Window): void {
     applyFilterVisibility();
   });
 
+  applyValTagsCb?.addEventListener("change", () => {
+    for (const row of rowOrder) {
+      updateRowCells(row);
+    }
+    updateSelectedCount();
+  });
+
   selectAllCb?.addEventListener("change", () => {
     const targetState = Boolean(selectAllCb.checked);
     for (const row of rowOrder) {
-      if (isRowActionable(row)) {
+      if (shouldRowBeVisible(row) && isRowActionable(row)) {
         row.checked = targetState;
         if (row.cb) row.cb.checked = targetState;
       }
@@ -388,6 +489,7 @@ export function initBatchDialogWindow(win: Window): void {
           phase: "queued",
           detailNote: "",
           rec: null,
+          valueSnap: service.getValueSnapshotV2(key),
           checked: false,
         };
         rowsById.set(id, row);
@@ -425,11 +527,15 @@ export function initBatchDialogWindow(win: Window): void {
       row.phase = "queued";
       row.detailNote = "";
       row.rec = null;
+      if (modeCtl.getValue() === "value-only") {
+        row.valueSnap = null;
+      }
       row.checked = false;
       updateRowCells(row);
     }
 
     const modeVal = modeCtl.getValue();
+    const isValueOnly = modeVal === "value-only";
     const allowAutoFile = modeVal === "hybrid-auto";
     const forceBM25Only = modeVal === "bm25-only";
     const concurrency = Number(concCtl.getValue()) || 4;
@@ -437,56 +543,117 @@ export function initBatchDialogWindow(win: Window): void {
     if (btnStart) btnStart.disabled = true;
     if (btnStop) btnStop.disabled = false;
     if (btnApplyAll) btnApplyAll.disabled = true;
-    updateStatus(`正在以 ${concurrency} 路并发分析 ${params.itemIDs.length} 篇文献...`);
+    updateStatus(
+      isValueOnly
+        ? `正在以 ${concurrency} 路并发执行深度学习价值审计 ${params.itemIDs.length} 篇（不修改目录）...`
+        : `正在以 ${concurrency} 路并发分析 ${params.itemIDs.length} 篇文献...`,
+    );
 
     try {
-      await service.runBatchRecommend(params.itemIDs, {
-        allowAutoFile,
-        forceBM25Only,
-        concurrency,
-        control,
-        onItemStart: (itemID) => {
-          const row = rowsById.get(itemID);
-          if (row) {
-            row.phase = "analyzing";
-            row.detailNote = "";
-            updateRowCells(row);
-          }
-        },
-        onItemError: (itemID, message) => {
-          const row = rowsById.get(itemID);
-          if (row) {
-            row.phase = "failed";
-            row.detailNote = message.slice(0, 60);
-            updateRowCells(row);
-          }
-        },
-        onProgress: (p, latest) => {
-          if (latest) {
-            const row = rowsById.get(latest.itemID) ?? rowsByKey.get(latest.itemKey);
+      if (isValueOnly) {
+        if (applyValTagsCb) applyValTagsCb.checked = true;
+        await service.runBatchValueAssess(params.itemIDs, {
+          concurrency,
+          control,
+          onItemStart: (itemID) => {
+            const row = rowsById.get(itemID);
             if (row) {
-              const existingSet = new Set([
-                ...latest.existingLeafKeys,
-                ...latest.existingNonLeafKeys,
-              ]);
-              const hasNew = latest.selected.some((s) => !existingSet.has(s.key));
-              row.rec = latest;
-              row.phase = latest.applied ? "applied" : "ready";
-              row.detailNote = latest.applied ? "自动归档" : "";
-              row.checked = !latest.applied && hasNew;
+              row.phase = "analyzing";
+              row.detailNote = "";
               updateRowCells(row);
             }
-          }
-          if (progressFill && p.total > 0) {
-            progressFill.style.width = `${Math.round((p.done / p.total) * 100)}%`;
-          }
-          const sec = ((Date.now() - analysisStart) / 1000).toFixed(1);
-          updateStatus(
-            `分析进度 ${p.done}/${p.total}（${concurrency} 并发 · ${sec}s）· 自动归档 ${p.autoFiled} · 待确认 ${p.needsReview} · 离线 ${p.offline} · 失败 ${p.failed}`,
-          );
-          updateSelectedCount();
-        },
-      });
+          },
+          onItemError: (itemID, message) => {
+            const row = rowsById.get(itemID);
+            if (row) {
+              row.phase = "failed";
+              row.detailNote = message.slice(0, 60);
+              updateRowCells(row);
+            }
+          },
+          onProgress: (p, latest, snap) => {
+            if (latest || snap) {
+              const key = snap?.ref.itemKey ?? latest?.itemKey ?? "";
+              const row =
+                (latest ? rowsById.get(latest.itemID) : undefined) ??
+                (key ? rowsByKey.get(key) : undefined);
+              if (row) {
+                if (latest) row.rec = latest;
+                if (snap) row.valueSnap = snap;
+                row.phase = "ready";
+                const rated = snap?.result.state === "rated" ? snap.result : null;
+                row.detailNote = rated
+                  ? `${rated.tier} · ${rated.score}分`
+                  : "◌ 待核（不改标签）";
+                row.checked = Boolean(rated);
+                updateRowCells(row);
+              }
+            }
+            if (progressFill && p.total > 0) {
+              progressFill.style.width = `${Math.round((p.done / p.total) * 100)}%`;
+            }
+            const sec = ((Date.now() - analysisStart) / 1000).toFixed(1);
+            const counts = { S: 0, A: 0, B: 0, C: 0, pending: 0 };
+            for (const r of rowOrder) {
+              const res = r.valueSnap?.result;
+              if (res?.state === "rated") counts[res.tier]++;
+              else if (res?.state === "pending") counts.pending++;
+            }
+            updateStatus(
+              `价值审计进度 ${p.done}/${p.total}（${concurrency} 并发 · ${sec}s）· S:${counts.S} / A:${counts.A} / B:${counts.B} / C:${counts.C} / 待核:${counts.pending} · 失败 ${p.failed}`,
+            );
+            updateSelectedCount();
+          },
+        });
+      } else {
+        await service.runBatchRecommend(params.itemIDs, {
+          allowAutoFile,
+          forceBM25Only,
+          concurrency,
+          control,
+          onItemStart: (itemID) => {
+            const row = rowsById.get(itemID);
+            if (row) {
+              row.phase = "analyzing";
+              row.detailNote = "";
+              updateRowCells(row);
+            }
+          },
+          onItemError: (itemID, message) => {
+            const row = rowsById.get(itemID);
+            if (row) {
+              row.phase = "failed";
+              row.detailNote = message.slice(0, 60);
+              updateRowCells(row);
+            }
+          },
+          onProgress: (p, latest) => {
+            if (latest) {
+              const row = rowsById.get(latest.itemID) ?? rowsByKey.get(latest.itemKey);
+              if (row) {
+                const existingSet = new Set([
+                  ...latest.existingLeafKeys,
+                  ...latest.existingNonLeafKeys,
+                ]);
+                const hasNew = latest.selected.some((s) => !existingSet.has(s.key));
+                row.rec = latest;
+                row.phase = latest.applied ? "applied" : "ready";
+                row.detailNote = latest.applied ? "自动归档" : "";
+                row.checked = !latest.applied && (hasNew || Boolean(applyValTagsCb?.checked && row.valueSnap?.result.state === "rated"));
+                updateRowCells(row);
+              }
+            }
+            if (progressFill && p.total > 0) {
+              progressFill.style.width = `${Math.round((p.done / p.total) * 100)}%`;
+            }
+            const sec = ((Date.now() - analysisStart) / 1000).toFixed(1);
+            updateStatus(
+              `分析进度 ${p.done}/${p.total}（${concurrency} 并发 · ${sec}s）· 自动归档 ${p.autoFiled} · 待确认 ${p.needsReview} · 离线 ${p.offline} · 失败 ${p.failed}`,
+            );
+            updateSelectedCount();
+          },
+        });
+      }
     } finally {
       isBusy = false;
       if (btnStart) btnStart.disabled = false;
@@ -520,16 +687,21 @@ export function initBatchDialogWindow(win: Window): void {
     }
     updateStatus(`正在分块事务写入 Zotero：0/${toApply.length}（每 8 条合并 1 次事务）...`);
 
+    const isValueOnly = modeCtl.getValue() === "value-only";
     try {
       const summary = await service.applyBatchSelections(
         toApply.map((r) => ({
           itemID: r.itemID,
           itemKey: r.itemKey,
           itemTitle: r.title,
-          selectedKeys: r.rec!.selected.map((s) => s.key),
+          selectedKeys: isValueOnly ? [] : (r.rec?.selected.map((s) => s.key) ?? []),
+          // Strictly pass undefined when not rated so pending rows NEVER clear user tags!
+          valueTier:
+            r.valueSnap?.result.state === "rated" ? r.valueSnap.result.tier : undefined,
         })),
         {
           mode: writeMode,
+          applyValueTags: isValueOnly || Boolean(applyValTagsCb?.checked),
           chunkSize: 8,
           onItemState: (itemKey, st, detail) => {
             const row = rowsByKey.get(itemKey);
