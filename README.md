@@ -1,5 +1,12 @@
 # Zotero Smart Collections
 
+[![Zotero 中文社区 · 已收录](https://zotero-chinese.com/badges/listed.svg)](https://zotero-chinese.com/plugins/)
+[![Zotero Add-on Market](https://img.shields.io/badge/Zotero-Add--on%20Market-4072E5?logo=zotero&logoColor=white)](https://github.com/syt2/zotero-addons)
+[![Release](https://img.shields.io/github/v/release/loveychen/zotero-smart-collections?logo=github)](https://github.com/loveychen/zotero-smart-collections/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/loveychen/zotero-smart-collections/total?logo=github)](https://github.com/loveychen/zotero-smart-collections/releases)
+[![Zotero 8–11](https://img.shields.io/badge/Zotero-8%E2%80%9311-CC2936?logo=zotero&logoColor=white)](https://www.zotero.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
 基于 **两阶段智能分组架构（第一步 Collection 信息维护 → 第二步 Item 归属划分）** 的 Zotero 10/11 插件，融合零外部依赖中英双语双通道 BM25 与 OpenAI-compatible LLM。
 
 ## 两阶段核心能力
