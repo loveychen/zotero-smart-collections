@@ -1,6 +1,6 @@
 {
   "name": "zotero-smart-collections",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Two-stage smart collection governance and hybrid BM25 + LLM filing plugin for Zotero 8–11",
   "license": "MIT",
   "author": "loveychen",

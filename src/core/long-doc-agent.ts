@@ -498,7 +498,7 @@ export async function runLongDocSegmentedAgentAudit(
   {"action":"submit_audit","audit": <严格遵守上方 JSON Schema 的 ValueAudit 对象>}
 
 铁律：
-- submit_audit.audit 中所有 refs[].id 与 refs[].quote 必须是已登记 evidence_segments（包括你刚才翻阅/检索新加入的 body_xx）里的逐字连续子串！
+- submit_audit.audit 中所有 refs[].id 与 refs[].quote 必须直接逐字摘自 evidence_segments[].text（包括你刚才翻阅/检索新加入的 body_xx），严禁直接抄写 chunk_notes 里的概括短语或省略拼接句子！
 - 不要重复翻阅已经足够清楚的内容；一旦关键机制、实证/消融与局限边界都已核实，立即 submit_audit。`,
   ].join("\n\n");
 
@@ -533,14 +533,15 @@ export async function runLongDocSegmentedAgentAudit(
   let lastModel = config.llmModel.trim();
   let agentStepsUsed = 0;
   let schemaRepairUsed = 0;
+  const maxSchemaRepairs = 2;
 
-  for (let turn = 0; turn < maxAgentSteps + 3; turn++) {
+  for (let turn = 0; turn < maxAgentSteps + 5; turn++) {
     const mustSubmit = agentStepsUsed >= maxAgentSteps;
     if (mustSubmit && turn === maxAgentSteps) {
       messages.push({
         role: "user",
         content:
-          "已达到翻阅步数上限，请立即综合已掌握的全部证据段，返回 {\"action\":\"submit_audit\",\"audit\":{...}}（确保所有 refs[].id 与 quote 来自已登记 evidence_segments，4/5分项需至少2条不同短引，不含 tier/score）。",
+          "已达到翻阅步数上限，请立即综合已掌握的全部证据段，返回 {\"action\":\"submit_audit\",\"audit\":{...}}（确保所有 refs[].id 与 quote 直接逐字复制自 evidence_segments[].text，切勿抄写 chunk_notes 概括语；4/5分项需至少2条不同短引，不含 tier/score）。",
       });
     }
 
@@ -554,7 +555,7 @@ export async function runLongDocSegmentedAgentAudit(
       requester,
       config,
       messages,
-      temperature: config.llmTemperature,
+      temperature: schemaRepairUsed > 0 ? 0 : config.llmTemperature,
     });
     lastModel = model;
 
@@ -562,7 +563,7 @@ export async function runLongDocSegmentedAgentAudit(
     try {
       obj = extractJsonObject(content);
     } catch (parseErr) {
-      if (schemaRepairUsed === 0) {
+      if (schemaRepairUsed < maxSchemaRepairs) {
         schemaRepairUsed++;
         messages.push({ role: "assistant", content });
         messages.push({
@@ -665,12 +666,12 @@ export async function runLongDocSegmentedAgentAudit(
       };
     } catch (valErr) {
       const msg = valErr instanceof Error ? valErr.message : String(valErr);
-      if (schemaRepairUsed === 0) {
+      if (schemaRepairUsed < maxSchemaRepairs) {
         schemaRepairUsed++;
         messages.push({ role: "assistant", content });
         messages.push({
           role: "user",
-          content: `submit_audit 校验未通过（原因：${msg}）。请修正后立即重新返回 {"action":"submit_audit","audit":{...}}：确保每个 refs[].id 和 quote 都是已提供的 evidence_segments 中的逐字连续子串，4/5分项需至少2条不同短引，严禁返回 tier/score/reading_plan。`,
+          content: `submit_audit 校验未通过（原因：${msg}）。请仅修正报错对应的引文或字段后立即重新返回 {"action":"submit_audit","audit":{...}}：务必直接从 evidence_segments[].text 原样逐字复制 quote（禁止抄写 chunk_notes 概括短语或改动标点/省略词），4/5分项需至少2条不同短引，严禁返回 tier/score/reading_plan。`,
         });
         continue;
       }

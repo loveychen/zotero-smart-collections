@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero Smart Collections",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Automatic smart collection recommendation and filing for Zotero powered by dual-channel bilingual BM25 and OpenAI-compatible LLMs.",
   "author": "loveychen",
   "homepage_url": "https://github.com/loveychen/zotero-smart-collections",

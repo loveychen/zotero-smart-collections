@@ -48,7 +48,7 @@
    pnpm install
    pnpm package
    ```
-   产物输出至 `dist/zotero-smart-collections-0.10.0.xpi` 与 `dist/update.json`。
+   产物输出至 `dist/zotero-smart-collections-0.10.1.xpi` 与 `dist/update.json`。
 3. **两步上手流程**：
    - **第一步（维护目录档案）**：在 Zotero Settings → `Smart Collections` 或右键任意 Collection → `① 打开全库 Collection 信息与 Prompt 管理中心...`，可导入自定义分类规范 Markdown（如 `collection-taxonomy.md`），或对尚未维护的目录点击 **「AI 一键冷启动空白目录」**（或「本地 BM25 离线冷启动」），审阅后保存并同步 BM25。
    - **第二步（文献智能分组）**：新文献入库自动触发，或选中单篇/多篇文献在右侧栏 `Smart Collections` 区块及右键菜单执行推荐与批量整理（支持 `2 / 4 / 6 / 8` 路并发分析与分块事务写入）。

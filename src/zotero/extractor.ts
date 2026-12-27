@@ -29,7 +29,21 @@ export function inspectTextContamination(raw: string): CleanTextCheck {
   let text = raw
     .replace(/^\uFEFF/, "")
     .replace(/\r\n/g, "\n")
-    .replace(/\u0000/g, "");
+    .replace(/\u0000/g, "")
+    .replace(/\x0c/g, "\n")
+    .replace(/\ufb00/g, "ff")
+    .replace(/\ufb01/g, "fi")
+    .replace(/\ufb02/g, "fl")
+    .replace(/\ufb03/g, "ffi")
+    .replace(/\ufb04/g, "ffl")
+    .replace(/\u00ad/g, "")
+    .replace(/([A-Za-z])-\n([a-z])/g, "$1$2");
+
+  // Repair widespread PDF OCR letter-spacing (e.g. "K n o w l e d g e" / "w e r e")
+  const spacedLetterHits = text.match(/\b[A-Za-z](?: [A-Za-z]){2,}\b/g);
+  if (spacedLetterHits && spacedLetterHits.length >= 25) {
+    text = text.replace(/\b[A-Za-z](?: [A-Za-z]){2,}\b/g, (m) => m.replace(/ /g, ""));
+  }
 
   // 1) Strip long inline base64 / data URI blobs
   const dataUriRe = /data:[a-z0-9/+.-]+;base64,[A-Za-z0-9+/=]{256,}/gi;
@@ -204,12 +218,48 @@ export function extractCleanHtmlDocument(rawHtml: string, url?: string): ParsedH
         flush();
 
         const combined = sections.map((s) => `${s.locator}\n${s.text}`).join("\n\n");
-        const checked = inspectTextContamination(combined);
+        const rawRootText = (root.textContent ?? "").replace(/[ \t]+/g, " ").trim();
+
+        // Handle React / X Articles / WeChat / Notion pages that wrap body paragraphs in <div>/<span>
+        // instead of <p>: if semantic block tags captured < 45% of root text, extract leaf block elements.
+        let finalSections = sections;
+        let finalCombined = combined;
+        if (rawRootText.length >= 500 && combined.length < rawRootText.length * 0.45) {
+          const divBlocks = Array.from(
+            root.querySelectorAll("h1,h2,h3,h4,p,li,pre,blockquote,figcaption,tr,div,section"),
+          ).filter((node) => {
+            const tag = node.tagName.toLowerCase();
+            if (tag === "div" || tag === "section") {
+              // Only keep leaf-like block containers that do not contain nested block containers
+              return !node.querySelector("h1,h2,h3,h4,p,li,pre,blockquote,figcaption,tr,div,section");
+            }
+            return !node.parentElement?.closest("li,pre,blockquote,tr");
+          });
+          const divLines: string[] = [];
+          for (const node of divBlocks) {
+            const tag = node.tagName.toLowerCase();
+            const txt = (node.textContent ?? "").replace(/\s+/g, " ").trim();
+            if (!txt) continue;
+            if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") {
+              divLines.push(`\n## ${txt}`);
+            } else {
+              divLines.push(txt);
+            }
+          }
+          const divJoined = divLines.join("\n").trim();
+          const divChecked = inspectTextContamination(divJoined);
+          if (divChecked.clean && divChecked.text.length > combined.length) {
+            finalCombined = divChecked.text;
+            finalSections = splitPlainTextIntoSections(divChecked.text);
+          }
+        }
+
+        const checked = inspectTextContamination(finalCombined);
         const mergedIssues = Array.from(new Set([...issues, ...checked.issues]));
         return {
           text: checked.text,
           sections: checked.clean
-            ? sections
+            ? finalSections
                 .map((s) => ({
                   locator: s.locator,
                   text: inspectTextContamination(s.text).text,
@@ -471,6 +521,41 @@ export function filterNonReferenceSections(
       out.push({ index: out.length, locator: sec.locator, text: cleanText });
     }
   }
+
+  // If a long document (>=14k chars) yielded < 3 sections (e.g. PDF with unnumbered headings),
+  // split oversized blocks into ~6k-char logical chunks so long-doc segmented analysis activates.
+  const totalChars = out.reduce((sum, s) => sum + s.text.length, 0);
+  if (totalChars >= 14000 && out.length > 0 && out.length < 3) {
+    const chunked: Array<{ index: number; locator: string; text: string }> = [];
+    for (const sec of out) {
+      if (sec.text.length <= 7500) {
+        chunked.push({ index: chunked.length, locator: sec.locator, text: sec.text });
+        continue;
+      }
+      const step = 6000;
+      let pos = 0;
+      let part = 1;
+      while (pos < sec.text.length) {
+        let end = Math.min(sec.text.length, pos + step);
+        if (end < sec.text.length) {
+          const nl = sec.text.lastIndexOf("\n", end);
+          if (nl > pos + 3500) end = nl;
+        }
+        const piece = sec.text.slice(pos, end).trim();
+        if (piece.length >= 120) {
+          chunked.push({
+            index: chunked.length,
+            locator: `${sec.locator} · 第${part}段`,
+            text: piece,
+          });
+          part++;
+        }
+        pos = end;
+      }
+    }
+    if (chunked.length >= 3) return chunked;
+  }
+
   return out;
 }
 
@@ -821,6 +906,7 @@ async function readAttachmentEvidence(
 
     if (isHtml) {
       // Read local HTML file directly with DOM-aware cleaning FIRST (avoids stale/dirty .zotero-ft-cache!)
+      let htmlCandidate: AttachmentReadOutcome | null = null;
       try {
         const filePath = await attachment.getFilePathAsync();
         if (filePath && (await IOUtils.exists(filePath))) {
@@ -837,7 +923,7 @@ async function readAttachmentEvidence(
             };
           }
           if (parsed.text && parsed.sections.length > 0) {
-            return {
+            htmlCandidate = {
               clean: true,
               text: parsed.text,
               sections: parsed.sections,
@@ -845,32 +931,32 @@ async function readAttachmentEvidence(
               issues: parsed.issues,
               sourceKind: "html",
             };
+            // Rich clean HTML extracted directly — return immediately
+            if (parsed.text.length >= 1200) {
+              return htmlCandidate;
+            }
           }
-          return {
-            clean: false,
-            text: "",
-            sections: [],
-            isAbstractOnlyPage: false,
-            issues: parsed.issues.length > 0 ? parsed.issues : ["unreadable"],
-            sourceKind: "html",
-          };
         }
       } catch {
         // Fallback to cache below
       }
 
+      // Fallback to sibling .zotero-ft-cache when SingleFile/client-rendered HTML yields < 1200 clean chars
       const cachedText = await tryReadCache();
       if (cachedText) {
         const checked = inspectTextContamination(cachedText);
-        return {
-          clean: checked.clean,
-          text: checked.text,
-          sections: checked.clean ? splitPlainTextIntoSections(checked.text) : [],
-          isAbstractOnlyPage: false,
-          issues: checked.issues,
-          sourceKind: "html",
-        };
+        if (checked.clean && checked.text.length > (htmlCandidate?.text.length ?? 0)) {
+          return {
+            clean: true,
+            text: checked.text,
+            sections: splitPlainTextIntoSections(checked.text),
+            isAbstractOnlyPage: false,
+            issues: checked.issues,
+            sourceKind: "html",
+          };
+        }
       }
+      if (htmlCandidate) return htmlCandidate;
       return {
         clean: false,
         text: "",

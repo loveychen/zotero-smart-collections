@@ -788,29 +788,22 @@ export async function requestStandaloneValueAuditV2(params: {
 
   let useJsonFormat = true;
   let lastError: Error | null = null;
-  let repairFeedback = "";
   let schemaAttempts = 0;
+  const maxSchemaRepairs = 2;
+  const messages: Array<{ role: string; content: string }> = [
+    { role: "system", content: prompt.system },
+    { role: "user", content: prompt.user },
+  ];
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const messages: Array<{ role: string; content: string }> = [
-        { role: "system", content: prompt.system },
-        { role: "user", content: prompt.user },
-      ];
-      if (repairFeedback) {
-        messages.push({
-          role: "user",
-          content: `上次返回的 JSON 未通过严格校验（原因：${repairFeedback}）。请严格修正并仅输出合法 JSON：确保每个 refs[].id 和 refs[].quote 是 target.segments 中的逐字连续子串，4/5分必须含至少两条不同短引，禁止输出 tier/score/reading_plan，覆盖度非 sufficient/partial 时 marks 与 limitation 全为 null。`,
-        });
-      }
-
       const res = await requester({
         method: "POST",
         url,
         headers,
         body: JSON.stringify({
           model: config.llmModel.trim(),
-          temperature: config.llmTemperature,
+          temperature: schemaAttempts > 0 ? 0 : config.llmTemperature,
           ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
           messages,
         }),
@@ -825,7 +818,7 @@ export async function requestStandaloneValueAuditV2(params: {
       if (res.status === 429 || res.status >= 500) {
         const delayMs = 800 * Math.pow(2, attempt);
         lastError = new Error(`LLM HTTP ${res.status}: ${res.text.slice(0, 200)}`);
-        if (attempt < 2) {
+        if (attempt < 4) {
           await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
@@ -859,9 +852,13 @@ export async function requestStandaloneValueAuditV2(params: {
       } catch (valErr) {
         const msg = valErr instanceof Error ? valErr.message : String(valErr);
         lastError = new Error(`价值审计校验未通过：${msg}`);
-        if (schemaAttempts === 0) {
+        if (schemaAttempts < maxSchemaRepairs) {
           schemaAttempts++;
-          repairFeedback = msg;
+          messages.push({ role: "assistant", content });
+          messages.push({
+            role: "user",
+            content: `你上一条 JSON 未通过严格校验（原因：${msg}）。请仅修正未通过的字段并重新返回完整合法 JSON：每个 refs[].quote 必须直接从 target.segments[].text 原样逐字复制（不要改写、省略或自造引文，也不要加额外解释文字），4/5分项至少含 2 条不同短引，禁止输出 tier/score/reading_plan，覆盖度非 sufficient/partial 时 marks 与 limitation 全为 null。`,
+          });
           continue;
         }
         // Final graceful check: if the ONLY issue on repair pass was single quote on a 4/5 mark,
@@ -883,7 +880,7 @@ export async function requestStandaloneValueAuditV2(params: {
       }
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      if (attempt < 2 && /timeout|network|429|5\d\d/i.test(lastError.message)) {
+      if (attempt < 4 && /timeout|network|429|5\d\d/i.test(lastError.message)) {
         await new Promise<void>((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
         continue;
       }

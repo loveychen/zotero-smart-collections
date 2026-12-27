@@ -6,6 +6,7 @@ import {
   extractJsonObject,
   parseValueAssessmentObject,
   requestLLMRecommendation,
+  requestStandaloneValueAuditV2,
   sanitizeLLMRecommendation,
 } from "../src/core/llm-client.ts";
 import {
@@ -27,6 +28,7 @@ import {
   finalizeValueAudit,
   gradeIntrinsicValue,
   parseValueAuditStrict,
+  segmentContainsQuote,
   type ValueAudit,
   type ValueEvidence,
   type ValueLevel,
@@ -1078,5 +1080,143 @@ describe("LLM Sanitization & Decision Gate", () => {
     const hits = searchFullSections(sections, "MFlashKV latency", 3, 600);
     expect(hits.length).toBeGreaterThanOrEqual(1);
     expect(hits[0]!.locator).toContain("Appendix A");
+  });
+
+  it("normalizes typographic/PDF quote variants, auto-relocates cross-segment quotes, preserves anti-fabrication floor, and passes repair context", async () => {
+    // 1) Typographic punctuation, decorative quotes, ligatures, PDF line-wrap hyphens, glued italic words, CJK-ASCII gaps
+    expect(
+      segmentContainsQuote(
+        "结论：我们采用“分层稀疏”策略—可将延迟降低 30%（在 Qwen3-0.6B 上验证）。",
+        '结论: 我们采用"分层稀疏"策略-可将延迟降低30%(在Qwen3-0.6B上验证)',
+      ),
+    ).toBe(true);
+    expect(
+      segmentContainsQuote(
+        "A Gödel Machine searches for ways thatprovablyimprove itself via ﬁne-grained self-\nimprovement.",
+        '“A Godel Machine searches for ways that provably improve itself via fine-grained self-improvement”',
+      ),
+    ).toBe(true);
+    expect(
+      segmentContainsQuote(
+        "We verify the live file against the recorded MD5 and damaged coordinates.",
+        "...verify the live file against the recorded MD5...",
+      ),
+    ).toBe(true);
+    // Internal ellipsis: both fragments must exist in order
+    expect(
+      segmentContainsQuote(
+        "The curriculum agent runs broad exploration before deep focus, while the verifier checks task completion.",
+        "curriculum agent runs broad exploration ... verifier checks task completion",
+      ),
+    ).toBe(true);
+    expect(
+      segmentContainsQuote(
+        "The curriculum agent runs broad exploration before deep focus, while the verifier checks task completion.",
+        "verifier checks task completion ... curriculum agent runs broad exploration",
+      ),
+    ).toBe(false);
+
+    // Negative: fabricated / paraphrased quotes MUST still fail
+    expect(
+      segmentContainsQuote(
+        "The model uses a cosine similarity decision head of 0.53M parameters.",
+        "The model achieves 99% accuracy across all unseen domains without training.",
+      ),
+    ).toBe(false);
+    expect(
+      segmentContainsQuote(
+        "Short segment text here.",
+        "totally different words",
+      ),
+    ).toBe(false);
+
+    // 2) Cross-segment auto-relocation when LLM mislabels body_01 vs body_02, while still blocking meta_01 for body needs
+    const ev: ValueEvidence = {
+      coverage: "sufficient",
+      issues: [],
+      segments: [
+        { id: "meta_01", kind: "meta", locator: "Metadata", text: "Title: Darwin Godel Machine\nVenue: ICLR 2026" },
+        { id: "body_01", kind: "body", locator: "1. Intro", text: "Fixed architectures cannot autonomously improve themselves across coding tasks." },
+        { id: "body_02", kind: "body", locator: "2. 任何第三方开源插件，装之前花 2 分钟打开它的 plugin.json、SKILL.md 和 install.sh 扫一眼", text: "The DGM relaxes theoretical proofs and instead requires empirical evidence from benchmark evaluations." },
+      ],
+    };
+
+    const crossSegAudit: ValueAudit = {
+      source: {
+        genre: "research",
+        origin: "primary",
+        basis: { text: "ICLR 2026 原创论文", refs: [{ id: "meta_01", quote: "Venue: ICLR 2026" }] },
+      },
+      lesson: {
+        text: "以基准实证替代形式化证明",
+        // Deliberately cites body_01 even though the quote lives in body_02!
+        refs: [{ id: "body_01", quote: "requires empirical evidence from benchmark evaluations" }],
+      },
+      question: "实证归档是否会过拟合基准测试？",
+      marks: {
+        gain: { level: 3, why: "有增量价值", refs: [{ id: "body_02", quote: "任何第三方开源插件，装之前花 2 分钟打开它的 plugin.json、SKILL.md 和 install.sh 扫一眼" }] },
+        mechanism: { level: 3, why: "给出归档迭代机制", refs: [{ id: "body_01", quote: "Fixed architectures cannot autonomously improve themselves" }] },
+        warrant: { level: 3, why: "有基准评测", refs: [{ id: "body_01", quote: "requires empirical evidence from benchmark evaluations" }] },
+        transfer: { level: 3, why: "可迁移到代码 Agent", refs: [{ id: "body_01", quote: "across coding tasks" }] },
+        density: { level: 3, why: "信息密度尚可", refs: [{ id: "body_02", quote: "The DGM relaxes theoretical proofs" }] },
+      },
+      limitation: {
+        text: "仅验证了代码基准",
+        refs: [{ id: "body_01", quote: "across coding tasks" }],
+      },
+    };
+
+    const graded = finalizeValueAudit(crossSegAudit, ev, { requireTwoQuotesForHighMarks: false });
+    expect(graded.state).toBe("rated");
+    // Verify r.id was relocated to real matching segment body_02
+    expect(crossSegAudit.lesson?.refs[0]?.id).toBe("body_02");
+    expect(crossSegAudit.marks.warrant?.refs[0]?.id).toBe("body_02");
+
+    // Negative: misattributed metadata quote for body-only limitation MUST still fail (cannot relocate to meta_01)
+    const metaOnlyLimit: ValueAudit = {
+      ...crossSegAudit,
+      limitation: { text: "仅引用元数据", refs: [{ id: "body_01", quote: "Title: Darwin Godel Machine" }] },
+    };
+    expect(() => finalizeValueAudit(metaOnlyLimit, ev, { requireTwoQuotesForHighMarks: false })).toThrow(
+      /unsupported quote for segment body_01: "Title: Darwin Godel Machine"/,
+    );
+
+    // 3) Single-pass repair loop MUST include prior assistant response + exact failed quote preview in follow-up user turn
+    let calls = 0;
+    let secondTurnMessages: Array<{ role: string; content: string }> = [];
+    const mockRequester = async (opts: { body?: string }) => {
+      calls++;
+      const parsedBody = JSON.parse(opts.body ?? "{}");
+      if (calls === 1) {
+        const bad = {
+          ...crossSegAudit,
+          lesson: { text: "自造引文测试", refs: [{ id: "body_01", quote: "completely fabricated quote here" }] },
+        };
+        return {
+          status: 200,
+          text: JSON.stringify({ choices: [{ message: { content: JSON.stringify(bad) } }] }),
+        };
+      }
+      secondTurnMessages = parsedBody.messages;
+      return {
+        status: 200,
+        text: JSON.stringify({ choices: [{ message: { content: JSON.stringify(crossSegAudit) } }] }),
+      };
+    };
+
+    const repaired = await requestStandaloneValueAuditV2({
+      requester: mockRequester,
+      config: { ...DEFAULT_CONFIG, llmApiKey: "test-key" },
+      target: { title: "Darwin Godel Machine", itemType: "preprint", evidence: ev },
+    });
+
+    expect(calls).toBe(2);
+    expect(repaired.result.state).toBe("rated");
+    expect(secondTurnMessages.some((m) => m.role === "assistant" && m.content.includes("completely fabricated quote here"))).toBe(true);
+    expect(
+      secondTurnMessages.some(
+        (m) => m.role === "user" && m.content.includes('unsupported quote for segment body_01: "completely fabricated quote here"'),
+      ),
+    ).toBe(true);
   });
 });

@@ -544,12 +544,104 @@ function normalizeWs(s: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
-function segmentContainsQuote(segmentText: string, quote: string): boolean {
+function normalizeForQuoteMatch(s: string): string {
+  return s
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "")
+    .replace(/\ufb00/g, "ff")
+    .replace(/\ufb01/g, "fi")
+    .replace(/\ufb02/g, "fl")
+    .replace(/\ufb03/g, "ffi")
+    .replace(/\ufb04/g, "ffl")
+    .replace(/([A-Za-z])-\s*\r?\n\s*([a-z])/g, "$1$2")
+    .replace(/[“”„‟]/g, '"')
+    .replace(/[‘’‚‛`]/g, "'")
+    .replace(/[—–―−]/g, "-")
+    .replace(/：/g, ":")
+    .replace(/，/g, ",")
+    .replace(/；/g, ";")
+    .replace(/（/g, "(")
+    .replace(/）/g, ")")
+    .replace(/[【「『]/g, "[")
+    .replace(/[】」』]/g, "]")
+    .replace(/？/g, "?")
+    .replace(/！/g, "!")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function stripOuterQuoteDecorators(q: string): string {
+  let out = q.trim();
+  const pairs: Array<[string, string]> = [
+    ['"', '"'],
+    ["'", "'"],
+    ["“", "”"],
+    ["‘", "’"],
+    ["「", "」"],
+    ["『", "』"],
+    ["`", "`"],
+  ];
+  for (const [l, r] of pairs) {
+    if (out.length >= 10 && out.startsWith(l) && out.endsWith(r)) {
+      out = out.slice(l.length, out.length - r.length).trim();
+    }
+  }
+  // Strip trailing/leading decorative ellipsis only when substantial quote remains
+  const strippedEllipsis = out.replace(/^(?:\.{3}|…)\s*/, "").replace(/\s*(?:\.{3}|…)$/, "").trim();
+  if (strippedEllipsis.length >= 8) out = strippedEllipsis;
+  return out;
+}
+
+export function segmentContainsQuote(segmentText: string, quote: string): boolean {
   const cleanQuote = quote.trim();
   if (!cleanQuote) return false;
+
+  // 1) Fast exact / whitespace-collapsed match
   if (segmentText.includes(cleanQuote)) return true;
-  // Secondary tolerance strictly for whitespace/newline normalization only (no fabricated words)
-  return normalizeWs(segmentText).includes(normalizeWs(cleanQuote));
+  if (normalizeWs(segmentText).includes(normalizeWs(cleanQuote))) return true;
+
+  // 2) Typographic / full-width punctuation / ligature / PDF hyphenation normalized match
+  const unwrapped = stripOuterQuoteDecorators(cleanQuote);
+  const normSeg = normalizeForQuoteMatch(segmentText);
+  const normQuote = normalizeForQuoteMatch(unwrapped);
+  if (normQuote.length < 4) return false;
+  if (normSeg.includes(normQuote)) return true;
+
+  // 3) Compact whitespace/hyphen-insensitive match strictly for PDF glued/spaced tokens,
+  //    line-wrap compound hyphens (e.g. "self-\nimprovement" vs "self-improvement"), & CJK-ASCII gaps.
+  //    Requires >= 10 non-space/non-hyphen characters to prevent accidental short-word false matches.
+  const compactQuote = normQuote.replace(/[\s-]+/g, "");
+  if (compactQuote.length >= 10) {
+    const compactSeg = normSeg.replace(/[\s-]+/g, "");
+    if (compactSeg.includes(compactQuote)) return true;
+  }
+
+  // 4) Ordered fragment match when LLM uses internal ellipsis ("part A ... part B" or "part A…part B"):
+  //    Every fragment must have >= 6 non-space chars and appear in order inside the segment.
+  if (/(?:\.{3}|…)/.test(unwrapped)) {
+    const parts = unwrapped
+      .split(/\s*(?:\.{3}|…)\s*/)
+      .map((p) => normalizeForQuoteMatch(p).replace(/[\s-]+/g, ""))
+      .filter((p) => p.length > 0);
+    if (parts.length >= 2 && parts.length <= 4 && parts.every((p) => p.length >= 6)) {
+      const compactSeg = normSeg.replace(/[\s-]+/g, "");
+      let cursor = 0;
+      let allInOrder = true;
+      for (const part of parts) {
+        const idx = compactSeg.indexOf(part, cursor);
+        if (idx === -1) {
+          allInOrder = false;
+          break;
+        }
+        cursor = idx + part.length;
+      }
+      if (allInOrder) return true;
+    }
+  }
+
+  return false;
 }
 
 function parseCitationsStrict(raw: unknown): ValueCitation[] {
@@ -668,12 +760,33 @@ export function verifyValueHintAgainstEvidence(
     }
   };
 
+  const segmentFullText = (seg: ValueEvidenceSegment): string =>
+    seg.locator ? `${seg.locator}\n${seg.text}` : seg.text;
+
   const cite = (refs: ValueCitation[], need: "any" | "content" | "body"): void => {
     let hasBody = false;
     for (const r of refs) {
-      const seg = index.get(r.id);
-      if (!seg || !segmentContainsQuote(seg.text, r.quote)) {
-        throw new Error(`unsupported quote for segment ${r.id}`);
+      let seg = index.get(r.id);
+      if (!seg || !segmentContainsQuote(segmentFullText(seg), r.quote)) {
+        // Cross-segment auto-relocation: if the verbatim quote exists in another eligible segment
+        // of the same document (including its section locator/heading), relocate r.id to the real
+        // matching segment (preferring body segments).
+        let relocated: ValueEvidenceSegment | undefined;
+        for (const cand of evidence.segments) {
+          if (need !== "any" && cand.kind === "meta") continue;
+          if (!segmentContainsQuote(segmentFullText(cand), r.quote)) continue;
+          if (!relocated || (relocated.kind !== "body" && cand.kind === "body")) {
+            relocated = cand;
+            if (cand.kind === "body") break;
+          }
+        }
+        if (relocated) {
+          r.id = relocated.id;
+          seg = relocated;
+        } else {
+          const preview = r.quote.replace(/\s+/g, " ").slice(0, 60);
+          throw new Error(`unsupported quote for segment ${r.id}: "${preview}"`);
+        }
       }
       if (need !== "any" && seg.kind === "meta") {
         throw new Error(`metadata-only citation not allowed (${r.id})`);
